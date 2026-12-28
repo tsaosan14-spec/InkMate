@@ -1,0 +1,1798 @@
+/**
+ * 墨伴 InkMate V1.5 四色独立 SVG 图层渲染器与手绘笔锋/交互状态机
+ *
+ * 职责：
+ * 1. 按四色独立 <g data-layer="correction|supplement|encouragement|inspiration"> 渲染批注与自由手绘笔迹；
+ * 2. 提供真钢笔可变宽笔锋多边形算法（buildCalligraphyPolygonPath / drawCalligraphyStroke），SVG 与 Canvas 导出 100% 同步；
+ * 3. 提供英文整词不腰斩 + 防行首标点 + 防单字孤行折行排版（layoutWrappedText / balanceOrphanLines）；
+ * 4. 统一管理 5 种完全互斥的画布指针交互模式：
+ *    - select（选中、文字框拖拽、锚点平移、锚点 4 角缩放、双击内联编辑）
+ *    - region（局部框选精批拉框）
+ *    - pen / highlighter（自由钢笔与半透明荧光笔手绘）
+ *    - eraser（自由笔迹高精度点选/划过擦除）
+ *    以及外部 Space 键平移门控，零句柄游离、零事件冲突、零临时节点残留。
+ */
+
+import {
+  CATEGORY_ORDER,
+  DEFAULT_CATEGORIES,
+  DEFAULT_FONT_SIZE,
+  clamp,
+  getFontFamilyByPreset,
+} from "./state.js";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+export const HANDWRITING_FONT_FAMILY =
+  '"KaiTi", "STKaiti", "Kaiti SC", "BiauKai", "FangSong", "STFangsong", "Segoe Print", "Bradley Hand", cursive, serif';
+
+// 无底框柔光配色（SVG text-shadow 与 Canvas shadowColor 共享，不画卡片大底框）
+export const TEXT_SOFT_HALO_COLOR = "rgba(255, 252, 245, 0.85)";
+
+// 锚点编辑缩放的最小归一化尺寸约束
+const MIN_ANCHOR_W = 0.03;
+const MIN_ANCHOR_H = 0.02;
+
+// 折行分词与标点保护规则
+const LINE_TOKEN_RE = /([A-Za-z0-9_'-]+|\s+|.)/gu;
+const TRAILING_PUNCT_RE = /[，。！？、；：,.!?;:）)】》」』”’]+$/u;
+const LEADING_FORBIDDEN_PUNCT_RE = /^[，。！？、；：,.!?;:）)】》」』”’]/u;
+const ENGLISH_WORD_CHAR_RE = /[A-Za-z0-9_'-]/;
+
+// 复用单个离屏 Canvas 上下文进行精确文字测量
+let _measureCtx = null;
+function getMeasureContext() {
+  if (!_measureCtx) {
+    const canvas = document.createElement("canvas");
+    _measureCtx = canvas.getContext("2d");
+  }
+  return _measureCtx;
+}
+
+/**
+ * 基于标准 1000px 纸宽的自适应缩放倍率（无上界截断，完美适配 3000×4000 等高清手机实拍图）
+ */
+export function getRenderScale(width, _height) {
+  return Math.max(0.85, (width || 1000) / 1000);
+}
+
+/**
+ * 计算高清自适应笔迹像素线宽（保证高分辨率手机照片上线条依然饱满醒目）
+ */
+export function getStrokeWidthPx(stroke, scale) {
+  return Math.max(2.2, (stroke?.width || 2.6) * scale * 1.15);
+}
+
+/** 基于字符串种子的确定性伪随机生成器（Mulberry32 变体），避免手绘抖动乱闪 */
+function createSeededRandom(seedStr) {
+  let h = 2166136261 >>> 0;
+  const text = String(seedStr || "inkmate");
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  let state = h >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Smoothstep 缓动函数 */
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * 将归一化点列转换为像素点列
+ */
+export function normalizedToPixelPoints(points, width, height) {
+  if (!Array.isArray(points)) return [];
+  return points.map(([nx, ny]) => [nx * width, ny * height]);
+}
+
+/**
+ * 计算真钢笔可变宽笔锋的闭合多边形顶点（像素坐标）
+ * - 起笔入锋（0.45 -> 1.05）
+ * - 中段微压感自然起伏（~0.98 ± 0.08）
+ * - 收笔轻提尖锋（1.0 -> 0.32）
+ * - 首尾圆滑端帽收口
+ */
+function computeCalligraphyOutline(pixelPoints, baseWidth) {
+  if (!Array.isArray(pixelPoints) || pixelPoints.length < 2) return [];
+  const bw = Math.max(1.2, Number(baseWidth) || 2.6);
+
+  // 1. 过滤近乎重合的相邻点
+  const cleaned = [pixelPoints[0]];
+  for (let i = 1; i < pixelPoints.length; i += 1) {
+    const prev = cleaned[cleaned.length - 1];
+    const curr = pixelPoints[i];
+    if (Math.hypot(curr[0] - prev[0], curr[1] - prev[1]) >= 0.45) {
+      cleaned.push(curr);
+    }
+  }
+  if (cleaned.length < 2) {
+    const p = pixelPoints[0];
+    const q = pixelPoints[pixelPoints.length - 1];
+    cleaned.push([q[0] + 0.6, q[1] + 0.1]);
+  }
+
+  // 2. 若采样点过少（如 2~4 点直线/短翼），细分为平滑多点以呈现起收笔锋
+  let pts = cleaned;
+  if (pts.length < 6) {
+    const dense = [];
+    const segSamples = Math.max(2, Math.ceil(6 / Math.max(1, pts.length - 1)));
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      for (let s = 0; s < segSamples; s += 1) {
+        const u = s / segSamples;
+        dense.push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u]);
+      }
+    }
+    dense.push(pts[pts.length - 1]);
+    pts = dense;
+  }
+
+  // 3. 计算累积弧长
+  const cumLen = [0];
+  for (let i = 1; i < pts.length; i += 1) {
+    const seg = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    cumLen.push(cumLen[i - 1] + seg);
+  }
+  const totalLen = Math.max(cumLen[cumLen.length - 1], 1e-4);
+
+  const leftSide = [];
+  const rightSide = [];
+  let firstTangent = [1, 0];
+  let lastTangent = [1, 0];
+  let firstRadius = bw * 0.25;
+  let lastRadius = bw * 0.18;
+
+  for (let i = 0; i < pts.length; i += 1) {
+    const t = cumLen[i] / totalLen;
+
+    // 计算平滑切向量（中心差分）
+    let tx;
+    let ty;
+    if (i === 0) {
+      tx = pts[1][0] - pts[0][0];
+      ty = pts[1][1] - pts[0][1];
+    } else if (i === pts.length - 1) {
+      tx = pts[i][0] - pts[i - 1][0];
+      ty = pts[i][1] - pts[i - 1][1];
+    } else {
+      tx = pts[i + 1][0] - pts[i - 1][0];
+      ty = pts[i + 1][1] - pts[i - 1][1];
+    }
+    const tLen = Math.hypot(tx, ty) || 1;
+    tx /= tLen;
+    ty /= tLen;
+
+    // 垂直法向量
+    const nx = -ty;
+    const ny = tx;
+
+    // 可变宽钢笔笔锋包络
+    let widthFactor;
+    if (t < 0.14) {
+      widthFactor = 0.45 + (1.05 - 0.45) * smoothstep(0, 0.14, t);
+    } else if (t > 0.80) {
+      widthFactor = 1.0 - (1.0 - 0.32) * smoothstep(0.80, 1.0, t);
+    } else {
+      const midT = (t - 0.14) / 0.66;
+      widthFactor = 0.99 + 0.07 * Math.sin(midT * Math.PI * 2.5);
+    }
+
+    const halfW = (bw * widthFactor) * 0.5;
+    if (i === 0) {
+      firstTangent = [tx, ty];
+      firstRadius = halfW;
+    }
+    if (i === pts.length - 1) {
+      lastTangent = [tx, ty];
+      lastRadius = halfW;
+    }
+
+    leftSide.push([pts[i][0] + nx * halfW, pts[i][1] + ny * halfW]);
+    rightSide.push([pts[i][0] - nx * halfW, pts[i][1] - ny * halfW]);
+  }
+
+  // 4. 拼接闭合多边形轮廓（左轮廓 -> 末端圆滑尖锋 -> 右轮廓逆序 -> 起点圆滑入锋）
+  const endPt = pts[pts.length - 1];
+  const endTip = [
+    endPt[0] + lastTangent[0] * lastRadius * 1.1,
+    endPt[1] + lastTangent[1] * lastRadius * 1.1,
+  ];
+  const startPt = pts[0];
+  const startTip = [
+    startPt[0] - firstTangent[0] * firstRadius * 0.9,
+    startPt[1] - firstTangent[1] * firstRadius * 0.9,
+  ];
+
+  const outline = [...leftSide, endTip];
+  for (let i = rightSide.length - 1; i >= 0; i -= 1) {
+    outline.push(rightSide[i]);
+  }
+  outline.push(startTip);
+  return outline;
+}
+
+/**
+ * 构建真钢笔可变宽笔锋的闭合 SVG Path（输入像素点列与基准线宽）
+ */
+export function buildCalligraphyPolygonPath(points, baseWidth) {
+  const outline = computeCalligraphyOutline(points, baseWidth);
+  if (outline.length < 3) return "";
+
+  const n = outline.length;
+  const startMidX = (outline[n - 1][0] + outline[0][0]) / 2;
+  const startMidY = (outline[n - 1][1] + outline[0][1]) / 2;
+  let d = `M ${startMidX.toFixed(2)} ${startMidY.toFixed(2)}`;
+
+  for (let i = 0; i < n; i += 1) {
+    const curr = outline[i];
+    const next = outline[(i + 1) % n];
+    const midX = (curr[0] + next[0]) / 2;
+    const midY = (curr[1] + next[1]) / 2;
+    d += ` Q ${curr[0].toFixed(2)} ${curr[1].toFixed(2)} ${midX.toFixed(2)} ${midY.toFixed(2)}`;
+  }
+  d += " Z";
+  return d;
+}
+
+/**
+ * 在离屏 Canvas 上绘制同一套真钢笔可变宽笔锋多边形（与 SVG 100% 一致）
+ */
+export function drawCalligraphyStroke(ctx, points, baseWidth, color, opacity = 0.92) {
+  const outline = computeCalligraphyOutline(points, baseWidth);
+  if (outline.length < 3) return;
+
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.globalAlpha = opacity;
+  ctx.beginPath();
+
+  const n = outline.length;
+  const startMidX = (outline[n - 1][0] + outline[0][0]) / 2;
+  const startMidY = (outline[n - 1][1] + outline[0][1]) / 2;
+  ctx.moveTo(startMidX, startMidY);
+
+  for (let i = 0; i < n; i += 1) {
+    const curr = outline[i];
+    const next = outline[(i + 1) % n];
+    const midX = (curr[0] + next[0]) / 2;
+    const midY = (curr[1] + next[1]) / 2;
+    ctx.quadraticCurveTo(curr[0], curr[1], midX, midY);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * 将归一化点列转换为平滑 SVG Path（中点二次贝塞尔曲线，供荧光笔与非笔锋曲线复用）
+ */
+export function pointsToSmoothPath(points, width, height) {
+  if (!Array.isArray(points) || points.length < 2) return "";
+
+  const pts = points.map(([nx, ny]) => [nx * width, ny * height]);
+  if (pts.length === 2) {
+    return `M ${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)} L ${pts[1][0].toFixed(2)} ${pts[1][1].toFixed(2)}`;
+  }
+
+  let d = `M ${pts[0][0].toFixed(2)} ${pts[0][1].toFixed(2)}`;
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const midX = (pts[i][0] + pts[i + 1][0]) / 2;
+    const midY = (pts[i][1] + pts[i + 1][1]) / 2;
+    d += ` Q ${pts[i][0].toFixed(2)} ${pts[i][1].toFixed(2)} ${midX.toFixed(2)} ${midY.toFixed(2)}`;
+  }
+  const last = pts[pts.length - 1];
+  d += ` L ${last[0].toFixed(2)} ${last[1].toFixed(2)}`;
+  return d;
+}
+
+/**
+ * 在离屏 Canvas 上绘制同一套平滑二次贝塞尔曲线（供荧光笔与非笔锋曲线复用）
+ */
+export function drawSmoothPointsOnCanvas(ctx, points, width, height) {
+  if (!Array.isArray(points) || points.length < 2) return;
+  const pts = points.map(([nx, ny]) => [nx * width, ny * height]);
+
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  if (pts.length === 2) {
+    ctx.lineTo(pts[1][0], pts[1][1]);
+  } else {
+    for (let i = 1; i < pts.length - 1; i += 1) {
+      const midX = (pts[i][0] + pts[i + 1][0]) / 2;
+      const midY = (pts[i][1] + pts[i + 1][1]) / 2;
+      ctx.quadraticCurveTo(pts[i][0], pts[i][1], midX, midY);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last[0], last[1]);
+  }
+  ctx.stroke();
+}
+
+/**
+ * 防单字孤行折行平衡：
+ * - 当段落折行 >= 2 行且最后一行极短（去末尾标点仅剩 1 字，或总长 <= 2 且倒数第二行 >= 6）时，
+ *   自动从倒数第二行末尾匀 1~2 个字符到末行；
+ * - 保护行首不落标点，同时保护不把英文单词从中间劈开。
+ */
+export function balanceOrphanLines(paraLines, ctx, maxTextWidth) {
+  if (!Array.isArray(paraLines) || paraLines.length < 2) return paraLines;
+
+  const result = [...paraLines];
+  const lastIdx = result.length - 1;
+  const prevIdx = lastIdx - 1;
+  const prev = result[prevIdx];
+  const last = result[lastIdx];
+
+  if (!prev || !last) return result;
+
+  const prevChars = Array.from(prev);
+  const lastChars = Array.from(last);
+  const lastCoreLen = Array.from(last.replace(TRAILING_PUNCT_RE, "")).length;
+
+  const isOrphan =
+    (lastCoreLen <= 1 && prevChars.length >= 5) ||
+    (lastChars.length <= 2 && prevChars.length >= 6);
+
+  if (!isOrphan) return result;
+
+  const candidates = [2, 1, 3];
+  for (const borrowCount of candidates) {
+    if (prevChars.length - borrowCount < 4) continue;
+    const splitIdx = prevChars.length - borrowCount;
+    const leftEdgeChar = prevChars[splitIdx - 1];
+    const rightEdgeChar = prevChars[splitIdx];
+
+    // 严禁把一个连续英文单词从中间劈开
+    if (ENGLISH_WORD_CHAR_RE.test(leftEdgeChar) && ENGLISH_WORD_CHAR_RE.test(rightEdgeChar)) {
+      continue;
+    }
+
+    const moved = prevChars.slice(splitIdx).join("").trimStart();
+    const nextPrev = prevChars.slice(0, splitIdx).join("").trimEnd();
+    const nextLast = moved + last;
+
+    if (!moved || !nextPrev) continue;
+    if (LEADING_FORBIDDEN_PUNCT_RE.test(nextLast)) continue;
+    if (ctx && ctx.measureText(nextLast).width > maxTextWidth * 1.04) continue;
+
+    result[prevIdx] = nextPrev;
+    result[lastIdx] = nextLast;
+    break;
+  }
+
+  return result;
+}
+
+/**
+ * 将单段文本按“英文整词不腰斩 + 防行首标点 + 防单字孤行”规则进行精确折行
+ */
+function wrapParagraphTokens(para, ctx, maxTextWidth) {
+  const tokens = para.match(LINE_TOKEN_RE) || [];
+  const paraLines = [];
+  let currentLine = "";
+
+  const pushToken = (tok) => {
+    // 行首不放纯空格
+    if (!currentLine && /^\s+$/.test(tok)) return;
+
+    const candidate = currentLine + tok;
+    if (!currentLine) {
+      if (ctx.measureText(tok).width <= maxTextWidth) {
+        currentLine = tok;
+      } else {
+        // 极端超长英文/URL 超过整行宽时，降级按字符折行
+        for (const ch of Array.from(tok)) {
+          if (currentLine && ctx.measureText(currentLine + ch).width > maxTextWidth) {
+            paraLines.push(currentLine);
+            currentLine = ch;
+          } else {
+            currentLine += ch;
+          }
+        }
+      }
+      return;
+    }
+
+    if (ctx.measureText(candidate).width <= maxTextWidth) {
+      currentLine = candidate;
+      return;
+    }
+
+    // 若即将换到新行开头的是行首禁排标点，且超出极微，直接粘在当前行尾避免标点掉行首
+    if (LEADING_FORBIDDEN_PUNCT_RE.test(tok) && tok.length === 1) {
+      if (ctx.measureText(candidate).width <= maxTextWidth * 1.08) {
+        currentLine = candidate;
+        return;
+      }
+      // 否则从当前行尾拉一个非英文中段字符陪标点一起换行
+      const chars = Array.from(currentLine);
+      if (chars.length >= 2) {
+        const tailChar = chars[chars.length - 1];
+        const beforeTail = chars[chars.length - 2];
+        if (!(ENGLISH_WORD_CHAR_RE.test(beforeTail) && ENGLISH_WORD_CHAR_RE.test(tailChar))) {
+          paraLines.push(chars.slice(0, -1).join("").trimEnd());
+          currentLine = tailChar + tok;
+          return;
+        }
+      }
+    }
+
+    // 正常换行：整词落到下一行开头
+    paraLines.push(currentLine.trimEnd());
+    currentLine = "";
+    if (/^\s+$/.test(tok)) return;
+
+    if (ctx.measureText(tok).width <= maxTextWidth) {
+      currentLine = tok;
+    } else {
+      for (const ch of Array.from(tok)) {
+        if (currentLine && ctx.measureText(currentLine + ch).width > maxTextWidth) {
+          paraLines.push(currentLine);
+          currentLine = ch;
+        } else {
+          currentLine += ch;
+        }
+      }
+    }
+  };
+
+  for (const tok of tokens) {
+    pushToken(tok);
+  }
+  if (currentLine) {
+    paraLines.push(currentLine.trimEnd());
+  }
+
+  return balanceOrphanLines(paraLines, ctx, maxTextWidth);
+}
+
+/**
+ * 自动换行排版计算（SVG 与 Canvas 导出共用）
+ * 支持：英文整词不腰斩 + 行首标点避让 + 防单字孤行 + 动态本地字体预设
+ */
+export function layoutWrappedText(ann, width, height, fontFamily = HANDWRITING_FONT_FAMILY) {
+  const scale = getRenderScale(width, height);
+  const fontSize = Math.round((ann.font_size || DEFAULT_FONT_SIZE) * scale);
+  const lineHeight = fontSize * 1.32;
+  // V2.1 极轻盈四周留白：严格紧贴实际文字本身，彻底消灭多余大方框
+  const padX = Math.max(4, 6 * scale);
+  const padY = Math.max(3, 4 * scale);
+  const cornerRadius = Math.max(4, 5 * scale);
+  const activeFont = fontFamily || HANDWRITING_FONT_FAMILY;
+
+  const boxX = ann.box.x * width;
+  const boxY = ann.box.y * height;
+  const wrapWidth = Math.max(fontSize * 4.2, ann.box.w * width);
+  const maxTextWidth = Math.max(fontSize * 2.4, wrapWidth - padX * 2);
+
+  const ctx = getMeasureContext();
+  ctx.font = `600 ${fontSize}px ${activeFont}`;
+
+  const rawText = String(ann.text || "").trim() || "（点击编辑批注）";
+  const paragraphs = rawText.split(/\r?\n/);
+  const lines = [];
+
+  for (const para of paragraphs) {
+    if (!para) {
+      lines.push("");
+      continue;
+    }
+    const wrapped = wrapParagraphTokens(para, ctx, maxTextWidth);
+    lines.push(...wrapped);
+  }
+
+  // 精确计算实际折行后的最大行像素宽与紧凑总高，严丝合缝贴紧文字本身
+  let maxLineWidth = 0;
+  for (const line of lines) {
+    const lineW = ctx.measureText(line).width;
+    if (lineW > maxLineWidth) maxLineWidth = lineW;
+  }
+  const actualTextH = Math.max(lineHeight, lines.length * lineHeight);
+  const boxW = Math.max(46 * scale, maxLineWidth + padX * 2);
+  const boxH = actualTextH + padY * 2;
+
+  return {
+    lines,
+    fontSize,
+    fontFamily: activeFont,
+    lineHeight,
+    padX,
+    padY,
+    cornerRadius,
+    boxX,
+    boxY,
+    boxW,
+    boxH,
+    wrapWidth,
+    maxLineWidth,
+    actualTextH,
+    cx: boxX + boxW / 2,
+    cy: boxY + boxH / 2,
+    scale,
+  };
+}
+
+/**
+ * 选择从 box 边缘到 anchor 边缘最自然的起止连接点
+ */
+function pickConnectionEndpoints(box, anchor) {
+  const bcx = box.x + box.w / 2;
+  const bcy = box.y + box.h / 2;
+  const acx = anchor.x + anchor.w / 2;
+  const acy = anchor.y + anchor.h / 2;
+
+  const boxPorts = [
+    [box.x, bcy],
+    [box.x + box.w, bcy],
+    [bcx, box.y],
+    [bcx, box.y + box.h],
+  ];
+
+  const anchorPorts = [
+    [anchor.x, acy],
+    [anchor.x + anchor.w, acy],
+    [acx, anchor.y],
+    [acx, anchor.y + anchor.h],
+  ];
+
+  let bestStart = boxPorts[0];
+  let bestEnd = anchorPorts[0];
+  let bestDist = Infinity;
+
+  for (const bp of boxPorts) {
+    for (const ap of anchorPorts) {
+      const dist = Math.hypot(bp[0] - ap[0], bp[1] - ap[1]);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestStart = bp;
+        bestEnd = ap;
+      }
+    }
+  }
+
+  return { start: bestStart, end: bestEnd, dist: bestDist };
+}
+
+/**
+ * 本地实时生成自然弯曲的手绘引导箭头笔迹（主曲线 + 末端两翼）
+ */
+export function buildLocalArrowStrokes(box, anchor, seed = "arrow") {
+  const { start, end, dist } = pickConnectionEndpoints(box, anchor);
+  if (dist < 0.025) {
+    return [];
+  }
+
+  const rand = createSeededRandom(`${seed}_arrow`);
+  const dx = end[0] - start[0];
+  const dy = end[1] - start[1];
+  const len = Math.max(dist, 1e-4);
+
+  const nx = -dy / len;
+  const ny = dx / len;
+  const bendDir = rand() > 0.5 ? 1 : -1;
+  const bendMag = clamp(len * 0.16, 0.014, 0.055) * bendDir;
+
+  const ctrlX = (start[0] + end[0]) / 2 + nx * bendMag;
+  const ctrlY = (start[1] + end[1]) / 2 + ny * bendMag;
+
+  const steps = 18;
+  const shaftPoints = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps;
+    const inv = 1 - t;
+    const jitter = i === 0 || i === steps ? 0 : (rand() - 0.5) * 0.002;
+    const x = inv * inv * start[0] + 2 * inv * t * ctrlX + t * t * end[0] + nx * jitter;
+    const y = inv * inv * start[1] + 2 * inv * t * ctrlY + t * t * end[1] + ny * jitter;
+    shaftPoints.push([clamp(x, 0.005, 0.995), clamp(y, 0.005, 0.995)]);
+  }
+
+  const prev = shaftPoints[shaftPoints.length - 2];
+  const tip = shaftPoints[shaftPoints.length - 1];
+  const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
+  const headLen = clamp(len * 0.09, 0.012, 0.024);
+  const spread = 0.52;
+
+  const leftWing = [
+    clamp(tip[0] - headLen * Math.cos(angle - spread), 0.005, 0.995),
+    clamp(tip[1] - headLen * Math.sin(angle - spread), 0.005, 0.995),
+  ];
+  const rightWing = [
+    clamp(tip[0] - headLen * Math.cos(angle + spread), 0.005, 0.995),
+    clamp(tip[1] - headLen * Math.sin(angle + spread), 0.005, 0.995),
+  ];
+
+  return [
+    {
+      kind: "arrow",
+      points: shaftPoints,
+      width: 2.5,
+      opacity: 0.92,
+      taper: true,
+    },
+    {
+      kind: "arrow_head",
+      points: [leftWing, tip, rightWing],
+      width: 2.4,
+      opacity: 0.94,
+      taper: true,
+    },
+  ];
+}
+
+/**
+ * 本地生成 5 种手绘标记笔迹（用于锚点实时拖拽缩放、手动新增或 /api/ink/preview 降级兜底）
+ */
+export function buildLocalMarkStrokes(markType, anchor, seed = "mark") {
+  const rand = createSeededRandom(`${seed}_${markType}`);
+  const { x, y, w, h } = anchor;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+
+  if (markType === "underline") {
+    const pts = [];
+    const steps = 16;
+    const baseY = y + h + 0.004;
+    for (let i = 0; i <= steps; i += 1) {
+      const t = i / steps;
+      const arch = Math.sin(t * Math.PI) * 0.0035;
+      const jitter = (rand() - 0.5) * 0.002;
+      pts.push([clamp(x + w * t, 0.005, 0.995), clamp(baseY - arch + jitter, 0.005, 0.995)]);
+    }
+    return [{ kind: "underline", points: pts, width: 2.6, opacity: 0.93, taper: true }];
+  }
+
+  if (markType === "wavy") {
+    const pts = [];
+    const steps = 26;
+    const baseY = y + h + 0.005;
+    const amp = clamp(h * 0.14, 0.003, 0.007);
+    for (let i = 0; i <= steps; i += 1) {
+      const t = i / steps;
+      const wave = Math.sin(t * Math.PI * 5) * amp;
+      const jitter = (rand() - 0.5) * 0.0012;
+      pts.push([clamp(x + w * t, 0.005, 0.995), clamp(baseY + wave + jitter, 0.005, 0.995)]);
+    }
+    return [{ kind: "wavy", points: pts, width: 2.5, opacity: 0.93, taper: true }];
+  }
+
+  if (markType === "check") {
+    const p1 = [clamp(x + w * 0.12, 0.005, 0.995), clamp(y + h * 0.55, 0.005, 0.995)];
+    const p2 = [clamp(x + w * 0.36, 0.005, 0.995), clamp(y + h * 0.92, 0.005, 0.995)];
+    const p3 = [clamp(x + w * 0.88, 0.005, 0.995), clamp(y + h * 0.12, 0.005, 0.995)];
+    return [{ kind: "check", points: [p1, p2, p3], width: 2.9, opacity: 0.95, taper: true }];
+  }
+
+  if (markType === "bracket") {
+    const bx = clamp(x - 0.008, 0.008, 0.98);
+    const curl = 0.012;
+    const pts = [
+      [clamp(bx + curl, 0.005, 0.995), clamp(y - 0.004, 0.005, 0.995)],
+      [bx, clamp(y + h * 0.18, 0.005, 0.995)],
+      [bx - 0.003, clamp(cy, 0.005, 0.995)],
+      [bx, clamp(y + h * 0.82, 0.005, 0.995)],
+      [clamp(bx + curl, 0.005, 0.995), clamp(y + h + 0.004, 0.005, 0.995)],
+    ];
+    return [{ kind: "bracket", points: pts, width: 2.6, opacity: 0.93, taper: true }];
+  }
+
+  const rx = w * 0.56;
+  const ry = Math.max(h * 0.62, 0.018);
+  const steps = 28;
+  const pts = [];
+  const startAngle = -0.35;
+  const totalAngle = Math.PI * 2.12;
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps;
+    const theta = startAngle + totalAngle * t;
+    const wobble = 1 + (rand() - 0.5) * 0.07;
+    const px = cx + Math.cos(theta) * rx * wobble;
+    const py = cy + Math.sin(theta) * ry * wobble;
+    pts.push([clamp(px, 0.005, 0.995), clamp(py, 0.005, 0.995)]);
+  }
+  return [{ kind: "circle", points: pts, width: 2.6, opacity: 0.93, taper: true }];
+}
+
+/** 本地组合生成完整笔迹（主标记 + 引导箭头） */
+export function buildLocalFullStrokes(ann) {
+  const markStrokes = buildLocalMarkStrokes(ann.mark_type, ann.anchor, ann.id);
+  const arrowStrokes = buildLocalArrowStrokes(ann.box, ann.anchor, ann.id);
+  return [...markStrokes, ...arrowStrokes];
+}
+
+/** 保留非箭头的主标记笔迹，根据最新文字框位置实时重算弯曲箭头 */
+export function rebuildArrowStrokes(existingStrokes, box, anchor, seed) {
+  const markOnly = (existingStrokes || []).filter(
+    (s) => s && !String(s.kind || "").startsWith("arrow")
+  );
+  const newArrows = buildLocalArrowStrokes(box, anchor, seed);
+  return [...markOnly, ...newArrows];
+}
+
+/** 计算点 P 到线段 AB 的最短欧氏距离（像素坐标，供橡皮擦精准命中检测） */
+function pointToSegmentDist(px, py, ax, ay, bx, by) {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = clamp(((px - ax) * abx + (py - ay) * aby) / lenSq, 0, 1);
+  return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
+}
+
+function pointToPolylineDistPx(px, py, normPoints, width, height) {
+  let minD = Infinity;
+  for (let i = 0; i < normPoints.length - 1; i += 1) {
+    const d = pointToSegmentDist(
+      px,
+      py,
+      normPoints[i][0] * width,
+      normPoints[i][1] * height,
+      normPoints[i + 1][0] * width,
+      normPoints[i + 1][1] * height
+    );
+    if (d < minD) minD = d;
+  }
+  return minD;
+}
+
+/** 创建带属性的 SVG 元素 */
+function createSvgEl(tag, attrs = {}) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [key, val] of Object.entries(attrs)) {
+    el.setAttribute(key, String(val));
+  }
+  return el;
+}
+
+/**
+ * 四色独立 SVG 图层渲染器与 5 模式互斥交互控制器
+ */
+export class AnnotationRenderer {
+  constructor(svgElement, callbacks = {}) {
+    this.svg = svgElement;
+    this.callbacks = callbacks;
+    this.width = 1000;
+    this.height = 1000;
+    this.fontFamily = HANDWRITING_FONT_FAMILY;
+    this.showArrows = false; // 默认隐藏引导箭头，保持纸面纯净
+    this.clozeMode = false; // V3.0 挖空遮罩自测模式
+    this.revealedClozeSet = new Set();
+    this.activeTool = "select"; // select | region | crop | pen | highlighter | eraser
+    this.drawCategory = "correction";
+    this.drawColor = "#C81E24";
+    this.isPanning = false;
+    this.lastState = null;
+
+    // 单一互斥交互状态机（同时仅存在一种活跃操作）
+    this.interaction = null;
+
+    this._onSvgPointerDown = this._handleSvgPointerDown.bind(this);
+    this._onPointerMove = this._handlePointerMove.bind(this);
+    this._onPointerUp = this._handlePointerUp.bind(this);
+    this._onWindowBlur = this.cancelActiveInteraction.bind(this);
+
+    this.svg.addEventListener("pointerdown", this._onSvgPointerDown);
+    window.addEventListener("pointermove", this._onPointerMove);
+    window.addEventListener("pointerup", this._onPointerUp);
+    window.addEventListener("pointercancel", this._onPointerUp);
+    window.addEventListener("blur", this._onWindowBlur);
+  }
+
+  /** 同步工具模式与自由画笔颜色，切换时立即干净清理未结束的临时交互态 */
+  syncToolState(state) {
+    const nextTool = state.activeTool || "select";
+    if (nextTool !== this.activeTool) {
+      this.cancelActiveInteraction();
+      this.activeTool = nextTool;
+    }
+    this.drawCategory = state.drawCategory || "correction";
+    const catMeta = state.categories?.[this.drawCategory];
+    this.drawColor = catMeta?.color || "#C81E24";
+    this._updateSvgModeClasses();
+  }
+
+  /** 外部 Space 平移开关（开启时禁用 SVG 工具拦截并清理半途操作） */
+  setPanning(panning) {
+    const next = Boolean(panning);
+    if (this.isPanning === next) return;
+    this.isPanning = next;
+    if (next) {
+      this.cancelActiveInteraction();
+    }
+    this._updateSvgModeClasses();
+  }
+
+  _updateSvgModeClasses() {
+    this.svg.classList.toggle("mode-panning", this.isPanning);
+    this.svg.classList.toggle("tool-mode-select", !this.isPanning && this.activeTool === "select");
+    this.svg.classList.toggle("mode-region", !this.isPanning && this.activeTool === "region");
+    this.svg.classList.toggle("mode-crop", !this.isPanning && this.activeTool === "crop");
+    this.svg.classList.toggle(
+      "mode-draw",
+      !this.isPanning && (this.activeTool === "pen" || this.activeTool === "highlighter")
+    );
+    this.svg.classList.toggle("mode-eraser", !this.isPanning && this.activeTool === "eraser");
+  }
+
+  /** 同色悬停联动高亮（供画布悬停与右侧批注清单双向调用） */
+  setHoveredAnnotation(hoveredId) {
+    const items = this.svg.querySelectorAll(".annotation-item");
+    for (const itemEl of items) {
+      const isHovered = Boolean(hoveredId) && itemEl.getAttribute("data-id") === hoveredId;
+      itemEl.classList.toggle("is-hovered", isHovered);
+    }
+  }
+
+  /** 强制取消并清理所有临时交互节点，防止状态或预览框残留 */
+  cancelActiveInteraction() {
+    if (!this.interaction) return;
+    if (this.interaction.tempEl && this.interaction.tempEl.parentNode) {
+      this.interaction.tempEl.remove();
+    }
+    this.interaction = null;
+  }
+
+  /** 确保 4 个独立颜色图层与顶部临时交互层按固定顺序存在 */
+  _ensureLayers() {
+    const layers = {};
+    for (const cat of CATEGORY_ORDER) {
+      let g = this.svg.querySelector(`g[data-layer="${cat}"]`);
+      if (!g) {
+        g = createSvgEl("g", { "data-layer": cat });
+        this.svg.appendChild(g);
+      }
+      layers[cat] = g;
+    }
+    let overlay = this.svg.querySelector('g[data-overlay="interaction"]');
+    if (!overlay) {
+      overlay = createSvgEl("g", { "data-overlay": "interaction" });
+      this.svg.appendChild(overlay);
+    }
+    layers._overlay = overlay;
+    return layers;
+  }
+
+  /** 将客户端屏幕坐标转换为 SVG 原始像素坐标（精确兼容任意 CSS 缩放） */
+  _clientToSvgPoint(clientX, clientY) {
+    const ctm = this.svg.getScreenCTM();
+    if (!ctm) return { x: 0, y: 0 };
+    const pt = this.svg.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    const local = pt.matrixTransform(ctm.inverse());
+    return { x: local.x, y: local.y };
+  }
+
+  /** 完整同步渲染全部四色图层（批注 + 自由手绘笔迹） */
+  render(state) {
+    if (!state.image) return;
+    this.lastState = state;
+    this.cancelActiveInteraction();
+
+    this.width = state.image.width || 1000;
+    this.height = state.image.height || 1000;
+    this.fontFamily = getFontFamilyByPreset(state.fontPreset);
+    this.showArrows = Boolean(state.showArrows);
+    this.clozeMode = Boolean(state.clozeMode);
+    this.revealedClozeSet = new Set(state.revealedClozeIds || []);
+    this.syncToolState(state);
+    this.svg.setAttribute("viewBox", `0 0 ${this.width} ${this.height}`);
+
+    const layers = this._ensureLayers();
+    for (const cat of CATEGORY_ORDER) {
+      const layerEl = layers[cat];
+      const layerVisible = !state.compareOriginal && state.visibleLayers[cat] !== false;
+      layerEl.style.display = layerVisible ? "" : "none";
+      layerEl.replaceChildren();
+    }
+    layers._overlay.replaceChildren();
+
+    const scale = getRenderScale(this.width, this.height);
+
+    // 1. 先在各色图层绘制自由手绘荧光笔与钢笔笔迹
+    const freehandList = Array.isArray(state.freehandStrokes) ? state.freehandStrokes : [];
+    for (const fh of freehandList) {
+      const targetLayer = layers[fh.category] || layers.correction;
+      const fhEl = this._buildFreehandElement(fh, scale);
+      if (fhEl) targetLayer.appendChild(fhEl);
+    }
+
+    // 2. 绘制四色结构化批注（挖空模式下对未揭晓项覆盖磨砂暖纸遮罩并隐藏答案防剧透）
+    for (const ann of state.annotations) {
+      const targetLayer = layers[ann.category] || layers.supplement;
+      if (this.clozeMode && ann.visible !== false && !this.revealedClozeSet.has(ann.id)) {
+        const maskEl = this._buildClozeMaskGroup(ann, scale, state.categories);
+        targetLayer.appendChild(maskEl);
+      } else {
+        const itemGroup = this._buildAnnotationGroup(
+          ann,
+          !this.clozeMode && state.selectedId === ann.id,
+          scale
+        );
+        if (this.clozeMode) {
+          itemGroup.classList.add("is-cloze-revealed");
+        }
+        targetLayer.appendChild(itemGroup);
+      }
+    }
+  }
+
+  /** V3.0 构建挖空自测模式的磨砂暖纸遮罩贴纸（覆盖在 anchor 字迹区域，点击揭晓） */
+  _buildClozeMaskGroup(ann, scale, categories) {
+    const padX = 0.008;
+    const padY = 0.007;
+    const minW = Math.max(0.1, ann.anchor.w + padX * 2);
+    const minH = Math.max(0.036, ann.anchor.h + padY * 2);
+    const cx = ann.anchor.x + ann.anchor.w / 2;
+    const cy = ann.anchor.y + ann.anchor.h / 2;
+    const nx = clamp(cx - minW / 2, 0.006, Math.max(0.006, 0.994 - minW));
+    const ny = clamp(cy - minH / 2, 0.006, Math.max(0.006, 0.994 - minH));
+
+    const x = nx * this.width;
+    const y = ny * this.height;
+    const w = minW * this.width;
+    const h = minH * this.height;
+    const radius = Math.max(6, 7 * scale);
+    const catLabel = (categories?.[ann.category] || DEFAULT_CATEGORIES[ann.category])?.label || "批注";
+    const fontSize = Math.round(clamp(Math.min(15 * scale, h * 0.44), 11 * scale, 17 * scale));
+
+    const g = createSvgEl("g", {
+      class: "cloze-mask-group",
+      "data-cloze-id": ann.id,
+      "data-category": ann.category,
+    });
+
+    const rect = createSvgEl("rect", {
+      class: "cloze-mask-rect",
+      x: x.toFixed(2),
+      y: y.toFixed(2),
+      width: w.toFixed(2),
+      height: h.toFixed(2),
+      rx: radius.toFixed(2),
+      ry: radius.toFixed(2),
+      stroke: ann.color,
+      "stroke-width": Math.max(1.6, 1.9 * scale).toFixed(2),
+      "stroke-dasharray": `${(6 * scale).toFixed(1)} ${(4 * scale).toFixed(1)}`,
+    });
+    g.appendChild(rect);
+
+    const label = createSvgEl("text", {
+      class: "cloze-mask-label",
+      x: (x + w / 2).toFixed(2),
+      y: (y + h / 2 + fontSize * 0.36).toFixed(2),
+      fill: ann.color,
+      "font-size": fontSize,
+      "text-anchor": "middle",
+    });
+    label.textContent = `点我揭晓 · ${catLabel}`;
+    g.appendChild(label);
+
+    // 阻止冒泡，防止触发画布左键拖拽平移
+    g.addEventListener("pointerdown", (evt) => {
+      evt.stopPropagation();
+    });
+    g.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      if (this.callbacks.onClozeToggle) {
+        this.callbacks.onClozeToggle(ann.id);
+      }
+    });
+
+    return g;
+  }
+
+  /** 构建单条自由手绘笔迹节点（钢笔走笔锋多边形，荧光笔走半透明宽平路径） */
+  _buildFreehandElement(fh, scale) {
+    if (!Array.isArray(fh.points) || fh.points.length < 2) return null;
+    if (fh.tool === "highlighter") {
+      const d = pointsToSmoothPath(fh.points, this.width, this.height);
+      if (!d) return null;
+      return createSvgEl("path", {
+        class: "freehand-stroke-item freehand-highlighter-path",
+        "data-freehand-id": fh.id,
+        d,
+        stroke: fh.color,
+        "stroke-width": Math.max(10, (fh.width || 15) * scale).toFixed(2),
+        "stroke-opacity": fh.opacity ?? 0.34,
+      });
+    }
+
+    const pixelPts = normalizedToPixelPoints(fh.points, this.width, this.height);
+    const d = buildCalligraphyPolygonPath(pixelPts, getStrokeWidthPx(fh, scale));
+    if (!d) return null;
+    return createSvgEl("path", {
+      class: "freehand-stroke-item freehand-pen-path",
+      "data-freehand-id": fh.id,
+      d,
+      fill: fh.color,
+      "fill-opacity": fh.opacity ?? 0.94,
+      stroke: "none",
+    });
+  }
+
+  /**
+   * 仅更新选中态高亮，不重建 SVG DOM 节点
+   * 避免按住未选中批注直接拖拽或双击时因节点销毁导致句柄游离或双击丢失
+   */
+  updateSelection(selectedId) {
+    const scale = getRenderScale(this.width, this.height);
+    const items = this.svg.querySelectorAll(".annotation-item");
+    for (const itemEl of items) {
+      const isSelected = Boolean(selectedId) && itemEl.getAttribute("data-id") === selectedId;
+      itemEl.classList.toggle("is-selected", isSelected);
+      const bgRect = itemEl.querySelector(".annotation-box-bg");
+      if (!bgRect) continue;
+      if (isSelected) {
+        const color = itemEl.getAttribute("data-color") || "#3D5A58";
+        bgRect.setAttribute("stroke", color);
+        bgRect.setAttribute("stroke-width", Math.max(1.5, 1.7 * scale).toFixed(2));
+        bgRect.setAttribute("stroke-dasharray", `${(6 * scale).toFixed(1)} ${(4 * scale).toFixed(1)}`);
+      } else {
+        // 未选中时彻底恢复透明无框状态
+        bgRect.removeAttribute("stroke");
+        bgRect.removeAttribute("stroke-width");
+        bgRect.removeAttribute("stroke-dasharray");
+      }
+    }
+  }
+
+  /** 按批注 ID 从当前已挂载的 SVG 树中查找最新元素句柄 */
+  _findMountedItemElements(id) {
+    const items = this.svg.querySelectorAll(".annotation-item");
+    for (const itemEl of items) {
+      if (itemEl.getAttribute("data-id") === id) {
+        return {
+          groupEl: itemEl,
+          strokesGroupEl: itemEl.querySelector(".annotation-strokes"),
+          anchorEditorEl: itemEl.querySelector(".annotation-anchor-editor"),
+          textGroupEl: itemEl.querySelector(".annotation-text-group"),
+        };
+      }
+    }
+    return null;
+  }
+
+  /** 同步锚点编辑虚线框与 4 角圆形缩放控制柄的位置 */
+  _syncAnchorEditorGeometry(anchorEditorEl, anchor, scale) {
+    if (!anchorEditorEl) return;
+    const x = anchor.x * this.width;
+    const y = anchor.y * this.height;
+    const w = anchor.w * this.width;
+    const h = anchor.h * this.height;
+
+    const anchorBox = anchorEditorEl.querySelector(".annotation-anchor-box");
+    if (anchorBox) {
+      anchorBox.setAttribute("x", x.toFixed(2));
+      anchorBox.setAttribute("y", y.toFixed(2));
+      anchorBox.setAttribute("width", w.toFixed(2));
+      anchorBox.setAttribute("height", h.toFixed(2));
+      anchorBox.setAttribute("rx", (4 * scale).toFixed(2));
+      anchorBox.setAttribute("ry", (4 * scale).toFixed(2));
+    }
+
+    const handleCoords = {
+      nw: [x, y],
+      ne: [x + w, y],
+      sw: [x, y + h],
+      se: [x + w, y + h],
+    };
+    const handleRadius = Math.max(5.5, 6.0 * scale);
+    for (const [name, [cx, cy]] of Object.entries(handleCoords)) {
+      const circle = anchorEditorEl.querySelector(`.anchor-handle[data-handle="${name}"]`);
+      if (circle) {
+        circle.setAttribute("cx", cx.toFixed(2));
+        circle.setAttribute("cy", cy.toFixed(2));
+        circle.setAttribute("r", handleRadius.toFixed(2));
+      }
+    }
+  }
+
+  /** 同步文字组内部的紧贴热区框、折行 <tspan> 与右侧宽度拉伸柄几何 */
+  _syncTextGroupLayout(textGroupEl, ann, scale) {
+    if (!textGroupEl) return null;
+    const layout = layoutWrappedText(ann, this.width, this.height, this.fontFamily);
+    textGroupEl.setAttribute(
+      "transform",
+      `rotate(${ann.rotation || 0} ${layout.cx.toFixed(2)} ${layout.cy.toFixed(2)})`
+    );
+
+    const bgRect = textGroupEl.querySelector(".annotation-box-bg");
+    if (bgRect) {
+      bgRect.setAttribute("x", layout.boxX.toFixed(2));
+      bgRect.setAttribute("y", layout.boxY.toFixed(2));
+      bgRect.setAttribute("width", layout.boxW.toFixed(2));
+      bgRect.setAttribute("height", layout.boxH.toFixed(2));
+      bgRect.setAttribute("rx", layout.cornerRadius.toFixed(2));
+      bgRect.setAttribute("ry", layout.cornerRadius.toFixed(2));
+    }
+
+    const textEl = textGroupEl.querySelector(".annotation-text-label");
+    if (textEl) {
+      textEl.setAttribute("x", (layout.boxX + layout.padX).toFixed(2));
+      textEl.setAttribute("y", (layout.boxY + layout.padY + layout.fontSize * 0.86).toFixed(2));
+      textEl.setAttribute("font-size", String(layout.fontSize));
+      textEl.setAttribute("font-family", layout.fontFamily);
+      textEl.replaceChildren();
+      layout.lines.forEach((line, index) => {
+        const tspan = createSvgEl("tspan", {
+          x: (layout.boxX + layout.padX).toFixed(2),
+          dy: index === 0 ? "0" : layout.lineHeight.toFixed(2),
+        });
+        tspan.textContent = line || " ";
+        textEl.appendChild(tspan);
+      });
+    }
+
+    const resizeHandle = textGroupEl.querySelector(".box-resize-handle");
+    if (resizeHandle) {
+      const handleW = Math.max(6, 7 * scale);
+      const handleH = clamp(layout.boxH * 0.56, 16 * scale, 34 * scale);
+      resizeHandle.setAttribute("x", (layout.boxX + layout.boxW - handleW * 0.35).toFixed(2));
+      resizeHandle.setAttribute("y", (layout.boxY + (layout.boxH - handleH) / 2).toFixed(2));
+      resizeHandle.setAttribute("width", handleW.toFixed(2));
+      resizeHandle.setAttribute("height", handleH.toFixed(2));
+      resizeHandle.setAttribute("rx", (handleW / 2).toFixed(2));
+      resizeHandle.setAttribute("ry", (handleW / 2).toFixed(2));
+    }
+
+    return layout;
+  }
+
+  /** 构建单条批注对应的 SVG <g> 节点 */
+  _buildAnnotationGroup(ann, isSelected, scale) {
+    const group = createSvgEl("g", {
+      class: `annotation-item${isSelected ? " is-selected" : ""}${ann.visible === false ? " is-hidden-item" : ""}`,
+      "data-id": ann.id,
+      "data-category": ann.category,
+      "data-color": ann.color,
+    });
+
+    // 1. 手绘笔迹层（真钢笔可变宽笔锋多边形，color 属性供同色悬停联动 drop-shadow 复用）
+    const strokesGroup = createSvgEl("g", {
+      class: "annotation-strokes",
+      style: `color:${ann.color};`,
+    });
+    this._populateStrokesGroup(strokesGroup, ann.strokes, ann.color, scale);
+    group.appendChild(strokesGroup);
+
+    // 2. 选中态锚点可编辑框（支持平移与 4 角缩放，未选中时由 CSS 隐藏）
+    const anchorEditor = createSvgEl("g", { class: "annotation-anchor-editor" });
+    const anchorBox = createSvgEl("rect", {
+      class: "annotation-anchor-box",
+      stroke: ann.color,
+      "stroke-width": Math.max(1.5, 1.7 * scale).toFixed(2),
+      "stroke-dasharray": `${(5 * scale).toFixed(1)} ${(3.5 * scale).toFixed(1)}`,
+    });
+    anchorEditor.appendChild(anchorBox);
+
+    const handleNames = ["nw", "ne", "sw", "se"];
+    const handleEls = {};
+    for (const handleName of handleNames) {
+      const handleCircle = createSvgEl("circle", {
+        class: "anchor-handle",
+        "data-handle": handleName,
+        stroke: ann.color,
+        "stroke-width": Math.max(1.6, 1.8 * scale).toFixed(2),
+      });
+      anchorEditor.appendChild(handleCircle);
+      handleEls[handleName] = handleCircle;
+    }
+    this._syncAnchorEditorGeometry(anchorEditor, ann.anchor, scale);
+    group.appendChild(anchorEditor);
+
+    // 3. 手写批注文字块（严格紧贴实际文字热区 + 选中态右侧宽度拉伸柄）
+    const textGroup = createSvgEl("g", { class: "annotation-text-group" });
+
+    const bgRect = createSvgEl("rect", { class: "annotation-box-bg" });
+    if (isSelected) {
+      bgRect.setAttribute("stroke", ann.color);
+      bgRect.setAttribute("stroke-width", Math.max(1.5, 1.7 * scale).toFixed(2));
+      bgRect.setAttribute("stroke-dasharray", `${(6 * scale).toFixed(1)} ${(4 * scale).toFixed(1)}`);
+    }
+    textGroup.appendChild(bgRect);
+
+    const textEl = createSvgEl("text", {
+      class: "annotation-text-label",
+      fill: ann.color,
+    });
+    textGroup.appendChild(textEl);
+
+    // V2.1 文字框右侧宽度拉伸柄（仅选中态由 CSS 显示，cursor: ew-resize）
+    const boxResizeHandle = createSvgEl("rect", {
+      class: "box-resize-handle",
+      fill: ann.color,
+      stroke: "#FCF9F3",
+      "stroke-width": Math.max(1.2, 1.4 * scale).toFixed(2),
+    });
+    textGroup.appendChild(boxResizeHandle);
+
+    this._syncTextGroupLayout(textGroup, ann, scale);
+    group.appendChild(textGroup);
+
+    // 悬停同色联动高亮：无箭头时悬停文字即可让对应原图标记轻柔提亮
+    group.addEventListener("pointerenter", () => {
+      if (this.activeTool !== "select" || this.isPanning) return;
+      group.classList.add("is-hovered");
+    });
+    group.addEventListener("pointerleave", () => {
+      group.classList.remove("is-hovered");
+    });
+
+    // 仅在选择模式下响应批注选中与拖拽（挖空自测模式下点击已揭晓项可重新盖回）
+    group.addEventListener("pointerdown", (evt) => {
+      if (this.isPanning || this.activeTool !== "select") return;
+      evt.stopPropagation();
+      if (this.clozeMode) return;
+      if (this.callbacks.onSelect) {
+        this.callbacks.onSelect(ann.id);
+      }
+    });
+
+    group.addEventListener("click", (evt) => {
+      if (!this.clozeMode || this.isPanning) return;
+      evt.stopPropagation();
+      if (this.callbacks.onClozeToggle) {
+        this.callbacks.onClozeToggle(ann.id);
+      }
+    });
+
+    // 拖动锚点虚线框：实时平移锚点并重绘手绘标记与引导箭头
+    anchorBox.addEventListener("pointerdown", (evt) => {
+      if (evt.button !== 0 || this.isPanning || this.activeTool !== "select") return;
+      evt.stopPropagation();
+      if (this.callbacks.onSelect) {
+        this.callbacks.onSelect(ann.id);
+      }
+
+      const mounted = this._findMountedItemElements(ann.id);
+      const startSvgPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+      this.interaction = {
+        mode: "move-anchor",
+        id: ann.id,
+        annSnapshot: {
+          ...ann,
+          box: { ...ann.box },
+          anchor: { ...ann.anchor },
+          strokes: ann.strokes,
+        },
+        startClientX: evt.clientX,
+        startClientY: evt.clientY,
+        startSvgPt,
+        originAnchor: { ...ann.anchor },
+        currentAnchor: { ...ann.anchor },
+        currentStrokes: ann.strokes,
+        moved: false,
+        groupEl: mounted?.groupEl || group,
+        strokesGroupEl: mounted?.strokesGroupEl || strokesGroup,
+        anchorEditorEl: mounted?.anchorEditorEl || anchorEditor,
+        textGroupEl: mounted?.textGroupEl || textGroup,
+        scale,
+      };
+    });
+
+    // 拖动 4 角圆形控制柄：实时缩放锚点尺寸并重绘手绘标记与引导箭头
+    for (const handleName of handleNames) {
+      handleEls[handleName].addEventListener("pointerdown", (evt) => {
+        if (evt.button !== 0 || this.isPanning || this.activeTool !== "select") return;
+        evt.stopPropagation();
+        if (this.callbacks.onSelect) {
+          this.callbacks.onSelect(ann.id);
+        }
+
+        const mounted = this._findMountedItemElements(ann.id);
+        const startSvgPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+        this.interaction = {
+          mode: "resize-anchor",
+          handle: handleName,
+          id: ann.id,
+          annSnapshot: {
+            ...ann,
+            box: { ...ann.box },
+            anchor: { ...ann.anchor },
+            strokes: ann.strokes,
+          },
+          startClientX: evt.clientX,
+          startClientY: evt.clientY,
+          startSvgPt,
+          originAnchor: { ...ann.anchor },
+          currentAnchor: { ...ann.anchor },
+          currentStrokes: ann.strokes,
+          moved: false,
+          groupEl: mounted?.groupEl || group,
+          strokesGroupEl: mounted?.strokesGroupEl || strokesGroup,
+          anchorEditorEl: mounted?.anchorEditorEl || anchorEditor,
+          textGroupEl: mounted?.textGroupEl || textGroup,
+          scale,
+        };
+      });
+    }
+
+    // V2.1 按住文字框右侧拉伸柄：60fps 实时调整文字折行宽度并重算紧凑热区
+    boxResizeHandle.addEventListener("pointerdown", (evt) => {
+      if (evt.button !== 0 || this.isPanning || this.activeTool !== "select") return;
+      evt.stopPropagation();
+      if (this.callbacks.onSelect) {
+        this.callbacks.onSelect(ann.id);
+      }
+
+      const mounted = this._findMountedItemElements(ann.id);
+      const startSvgPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+      this.interaction = {
+        mode: "resize-box",
+        id: ann.id,
+        annSnapshot: {
+          ...ann,
+          box: { ...ann.box },
+          anchor: { ...ann.anchor },
+          strokes: ann.strokes,
+        },
+        startClientX: evt.clientX,
+        startClientY: evt.clientY,
+        startSvgPt,
+        originBox: { ...ann.box },
+        currentBox: { ...ann.box },
+        currentStrokes: ann.strokes,
+        moved: false,
+        groupEl: mounted?.groupEl || group,
+        strokesGroupEl: mounted?.strokesGroupEl || strokesGroup,
+        textGroupEl: mounted?.textGroupEl || textGroup,
+        scale,
+      };
+    });
+
+    // 仅在文字块上按住可拖拽移动位置（挖空自测模式下锁定防误拖）
+    textGroup.addEventListener("pointerdown", (evt) => {
+      if (evt.button !== 0 || this.isPanning || this.activeTool !== "select" || this.clozeMode) {
+        return;
+      }
+      evt.stopPropagation();
+      if (this.callbacks.onSelect) {
+        this.callbacks.onSelect(ann.id);
+      }
+
+      const mounted = this._findMountedItemElements(ann.id);
+      const startSvgPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+      this.interaction = {
+        mode: "move-box",
+        id: ann.id,
+        annSnapshot: {
+          ...ann,
+          box: { ...ann.box },
+          anchor: { ...ann.anchor },
+          strokes: ann.strokes,
+        },
+        startClientX: evt.clientX,
+        startClientY: evt.clientY,
+        startSvgPt,
+        originBox: { ...ann.box },
+        currentBox: { ...ann.box },
+        currentStrokes: ann.strokes,
+        moved: false,
+        groupEl: mounted?.groupEl || group,
+        strokesGroupEl: mounted?.strokesGroupEl || strokesGroup,
+        textGroupEl: mounted?.textGroupEl || textGroup,
+        scale,
+      };
+    });
+
+    // V3.0 画布右键快捷菜单（仅非挖空自测模式）
+    textGroup.addEventListener("contextmenu", (evt) => {
+      if (this.clozeMode) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      if (this.callbacks.onSelect) {
+        this.callbacks.onSelect(ann.id);
+      }
+      if (this.callbacks.onContextMenu) {
+        this.callbacks.onContextMenu(ann.id, evt.clientX, evt.clientY);
+      }
+    });
+
+    // 双击文字块进入原位快速编辑（仅选择模式且非挖空自测）
+    textGroup.addEventListener("dblclick", (evt) => {
+      if (this.isPanning || this.activeTool !== "select" || this.clozeMode) return;
+      evt.stopPropagation();
+      if (this.callbacks.onDoubleClick) {
+        const rect = textGroup.getBoundingClientRect();
+        this.callbacks.onDoubleClick(ann.id, rect);
+      }
+    });
+
+    return group;
+  }
+
+  /** 将笔迹列表渲染进指定的 <g class="annotation-strokes">（遵循 showArrows 开关） */
+  _populateStrokesGroup(container, strokes, color, scale) {
+    container.replaceChildren();
+    if (!Array.isArray(strokes)) return;
+
+    for (const stroke of strokes) {
+      if (!Array.isArray(stroke.points) || stroke.points.length < 2) continue;
+      // 默认 showArrows === false 时彻底跳过所有引导箭头（arrow / arrow_head），纸面干净无杂线
+      if (!this.showArrows && String(stroke.kind || "").startsWith("arrow")) {
+        continue;
+      }
+      const basePxWidth = getStrokeWidthPx(stroke, scale);
+      const opacity = stroke.opacity ?? 0.92;
+
+      if (stroke.taper !== false) {
+        const pixelPts = normalizedToPixelPoints(stroke.points, this.width, this.height);
+        const polyD = buildCalligraphyPolygonPath(pixelPts, basePxWidth);
+        if (polyD) {
+          const polyPath = createSvgEl("path", {
+            class: "annotation-stroke-polygon",
+            "data-kind": stroke.kind || "line",
+            d: polyD,
+            fill: color,
+            "fill-opacity": opacity,
+            stroke: "none",
+          });
+          container.appendChild(polyPath);
+          continue;
+        }
+      }
+
+      const d = pointsToSmoothPath(stroke.points, this.width, this.height);
+      if (!d) continue;
+      const path = createSvgEl("path", {
+        class: "annotation-stroke-path",
+        "data-kind": stroke.kind || "line",
+        d,
+        stroke: color,
+        "stroke-width": basePxWidth.toFixed(2),
+        "stroke-opacity": opacity,
+      });
+      container.appendChild(path);
+    }
+  }
+
+  /** SVG 根级指针按下：统一调度非 select 模式（region / pen / highlighter / eraser） */
+  _handleSvgPointerDown(evt) {
+    if (evt.button !== 0 || this.isPanning || this.activeTool === "select") return;
+    evt.stopPropagation();
+
+    const scale = getRenderScale(this.width, this.height);
+    const startPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+    const startNormX = clamp(startPt.x / this.width, 0.005, 0.995);
+    const startNormY = clamp(startPt.y / this.height, 0.005, 0.995);
+    const layers = this._ensureLayers();
+
+    if (this.activeTool === "region" || this.activeTool === "crop") {
+      const isCrop = this.activeTool === "crop";
+      const rectEl = createSvgEl("rect", {
+        class: isCrop ? "crop-select-rect" : "region-select-rect",
+        x: (startNormX * this.width).toFixed(2),
+        y: (startNormY * this.height).toFixed(2),
+        width: "0",
+        height: "0",
+        "stroke-width": Math.max(2, 2.2 * scale).toFixed(2),
+        "stroke-dasharray": `${(8 * scale).toFixed(1)} ${(5 * scale).toFixed(1)}`,
+      });
+      layers._overlay.appendChild(rectEl);
+
+      this.interaction = {
+        mode: isCrop ? "crop" : "region",
+        startNorm: [startNormX, startNormY],
+        currentBox: { x: startNormX, y: startNormY, w: 0, h: 0 },
+        tempEl: rectEl,
+      };
+      return;
+    }
+
+    if (this.activeTool === "pen" || this.activeTool === "highlighter") {
+      const tool = this.activeTool;
+      const isHighlighter = tool === "highlighter";
+      const previewEl = createSvgEl("path", {
+        class: isHighlighter ? "freehand-highlighter-path" : "freehand-pen-path",
+        d: "",
+        fill: isHighlighter ? "none" : this.drawColor,
+        "fill-opacity": isHighlighter ? "0" : "0.94",
+        stroke: isHighlighter ? this.drawColor : "none",
+        "stroke-width": isHighlighter ? Math.max(10, 15 * scale).toFixed(2) : "0",
+        "stroke-opacity": isHighlighter ? "0.34" : "0",
+      });
+      layers._overlay.appendChild(previewEl);
+
+      this.interaction = {
+        mode: "draw",
+        tool,
+        category: this.drawCategory,
+        color: this.drawColor,
+        width: isHighlighter ? 15 : 3.0,
+        opacity: isHighlighter ? 0.34 : 0.94,
+        points: [[startNormX, startNormY]],
+        lastPx: [startPt.x, startPt.y],
+        tempEl: previewEl,
+        scale,
+      };
+      return;
+    }
+
+    if (this.activeTool === "eraser") {
+      this.interaction = {
+        mode: "erase",
+        erasedIds: new Set(),
+        scale,
+      };
+      this._tryEraseAtPoint(startPt.x, startPt.y, scale);
+    }
+  }
+
+  /** 在橡皮擦模式下检测并即时隐藏命中的自由笔迹（松手统一入历史栈） */
+  _tryEraseAtPoint(px, py, scale) {
+    if (!this.interaction || this.interaction.mode !== "erase" || !this.lastState) return;
+    const freehandList = this.lastState.freehandStrokes || [];
+    for (const fh of freehandList) {
+      if (this.interaction.erasedIds.has(fh.id)) continue;
+      if (this.lastState.visibleLayers?.[fh.category] === false) continue;
+
+      const strokeWidthPx =
+        fh.tool === "highlighter"
+          ? Math.max(10, (fh.width || 15) * scale)
+          : getStrokeWidthPx(fh, scale);
+      const hitRadius = Math.max(12 * scale, strokeWidthPx * 0.9);
+      const dist = pointToPolylineDistPx(px, py, fh.points, this.width, this.height);
+      if (dist <= hitRadius) {
+        this.interaction.erasedIds.add(fh.id);
+        const domNode = this.svg.querySelector(`[data-freehand-id="${fh.id}"]`);
+        if (domNode) {
+          domNode.style.opacity = "0.12";
+        }
+      }
+    }
+  }
+
+  /** 指针移动分发：严格按单一 interaction.mode 互斥执行 */
+  _handlePointerMove(evt) {
+    if (!this.interaction) return;
+    const ds = this.interaction;
+    const nowPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+
+    if (ds.mode === "region" || ds.mode === "crop") {
+      const nx = clamp(nowPt.x / this.width, 0.005, 0.995);
+      const ny = clamp(nowPt.y / this.height, 0.005, 0.995);
+      const x = Math.min(ds.startNorm[0], nx);
+      const y = Math.min(ds.startNorm[1], ny);
+      const w = Math.abs(nx - ds.startNorm[0]);
+      const h = Math.abs(ny - ds.startNorm[1]);
+      ds.currentBox = { x, y, w, h };
+
+      ds.tempEl.setAttribute("x", (x * this.width).toFixed(2));
+      ds.tempEl.setAttribute("y", (y * this.height).toFixed(2));
+      ds.tempEl.setAttribute("width", (w * this.width).toFixed(2));
+      ds.tempEl.setAttribute("height", (h * this.height).toFixed(2));
+      return;
+    }
+
+    if (ds.mode === "draw") {
+      const distPx = Math.hypot(nowPt.x - ds.lastPx[0], nowPt.y - ds.lastPx[1]);
+      if (distPx < Math.max(2.2, 2.5 * ds.scale)) return;
+
+      ds.lastPx = [nowPt.x, nowPt.y];
+      ds.points.push([
+        clamp(nowPt.x / this.width, 0.003, 0.997),
+        clamp(nowPt.y / this.height, 0.003, 0.997),
+      ]);
+
+      if (ds.tool === "highlighter") {
+        ds.tempEl.setAttribute("d", pointsToSmoothPath(ds.points, this.width, this.height));
+      } else {
+        const pixelPts = normalizedToPixelPoints(ds.points, this.width, this.height);
+        ds.tempEl.setAttribute(
+          "d",
+          buildCalligraphyPolygonPath(pixelPts, getStrokeWidthPx(ds, ds.scale))
+        );
+      }
+      return;
+    }
+
+    if (ds.mode === "erase") {
+      this._tryEraseAtPoint(nowPt.x, nowPt.y, ds.scale);
+      return;
+    }
+
+    // 以下三种均为 select 模式下的拖拽（文字框/锚点平移/锚点缩放）
+    const screenDist = Math.hypot(evt.clientX - ds.startClientX, evt.clientY - ds.startClientY);
+    if (!ds.moved && screenDist < 3) return;
+    ds.moved = true;
+
+    const deltaNormX = (nowPt.x - ds.startSvgPt.x) / this.width;
+    const deltaNormY = (nowPt.y - ds.startSvgPt.y) / this.height;
+
+    if (ds.mode === "move-anchor") {
+      const nextAnchor = {
+        ...ds.originAnchor,
+        x: clamp(ds.originAnchor.x + deltaNormX, 0.01, Math.max(0.01, 0.99 - ds.originAnchor.w)),
+        y: clamp(ds.originAnchor.y + deltaNormY, 0.01, Math.max(0.01, 0.99 - ds.originAnchor.h)),
+      };
+      ds.currentAnchor = nextAnchor;
+      this._syncAnchorEditorGeometry(ds.anchorEditorEl, nextAnchor, ds.scale);
+
+      const nextStrokes = buildLocalFullStrokes({
+        ...ds.annSnapshot,
+        anchor: nextAnchor,
+      });
+      ds.currentStrokes = nextStrokes;
+      this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+      return;
+    }
+
+    if (ds.mode === "resize-anchor") {
+      const origLeft = ds.originAnchor.x;
+      const origTop = ds.originAnchor.y;
+      const origRight = origLeft + ds.originAnchor.w;
+      const origBottom = origTop + ds.originAnchor.h;
+
+      let left = origLeft;
+      let right = origRight;
+      let top = origTop;
+      let bottom = origBottom;
+
+      if (ds.handle === "nw" || ds.handle === "sw") {
+        left = clamp(origLeft + deltaNormX, 0.01, origRight - MIN_ANCHOR_W);
+      } else {
+        right = clamp(origRight + deltaNormX, origLeft + MIN_ANCHOR_W, 0.99);
+      }
+
+      if (ds.handle === "nw" || ds.handle === "ne") {
+        top = clamp(origTop + deltaNormY, 0.01, origBottom - MIN_ANCHOR_H);
+      } else {
+        bottom = clamp(origBottom + deltaNormY, origTop + MIN_ANCHOR_H, 0.99);
+      }
+
+      const nextAnchor = {
+        x: left,
+        y: top,
+        w: Math.max(MIN_ANCHOR_W, right - left),
+        h: Math.max(MIN_ANCHOR_H, bottom - top),
+      };
+      ds.currentAnchor = nextAnchor;
+      this._syncAnchorEditorGeometry(ds.anchorEditorEl, nextAnchor, ds.scale);
+
+      const nextStrokes = buildLocalFullStrokes({
+        ...ds.annSnapshot,
+        anchor: nextAnchor,
+      });
+      ds.currentStrokes = nextStrokes;
+      this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+      return;
+    }
+
+    if (ds.mode === "resize-box") {
+      const maxAllowedW = Math.min(0.65, Math.max(0.09, 0.99 - ds.originBox.x));
+      const nextW = clamp(ds.originBox.w + deltaNormX, 0.09, maxAllowedW);
+      const tempBox = {
+        ...ds.originBox,
+        w: nextW,
+      };
+      const updatedLayout = this._syncTextGroupLayout(
+        ds.textGroupEl,
+        { ...ds.annSnapshot, box: tempBox },
+        ds.scale
+      );
+      const tightH = updatedLayout
+        ? clamp(updatedLayout.boxH / this.height, 0.02, 0.9)
+        : ds.originBox.h;
+      const nextBox = {
+        ...tempBox,
+        h: tightH,
+      };
+      ds.currentBox = nextBox;
+
+      const nextStrokes = rebuildArrowStrokes(
+        ds.annSnapshot.strokes,
+        nextBox,
+        ds.annSnapshot.anchor,
+        ds.id
+      );
+      ds.currentStrokes = nextStrokes;
+      this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+      return;
+    }
+
+    // mode === "move-box"
+    const nextBox = {
+      ...ds.originBox,
+      x: clamp(ds.originBox.x + deltaNormX, 0.01, Math.max(0.01, 0.99 - ds.originBox.w)),
+      y: clamp(ds.originBox.y + deltaNormY, 0.01, Math.max(0.01, 0.99 - ds.originBox.h)),
+    };
+    ds.currentBox = nextBox;
+
+    const shiftPxX = (nextBox.x - ds.originBox.x) * this.width;
+    const shiftPxY = (nextBox.y - ds.originBox.y) * this.height;
+    const originLayout = layoutWrappedText(ds.annSnapshot, this.width, this.height, this.fontFamily);
+    const rot = ds.annSnapshot.rotation || 0;
+    ds.textGroupEl.setAttribute(
+      "transform",
+      `translate(${shiftPxX.toFixed(2)} ${shiftPxY.toFixed(2)}) rotate(${rot} ${originLayout.cx.toFixed(2)} ${originLayout.cy.toFixed(2)})`
+    );
+
+    const nextStrokes = rebuildArrowStrokes(
+      ds.annSnapshot.strokes,
+      nextBox,
+      ds.annSnapshot.anchor,
+      ds.id
+    );
+    ds.currentStrokes = nextStrokes;
+    this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+  }
+
+  /** 松手结束交互：干净清理临时预览并提交回调 */
+  _handlePointerUp() {
+    if (!this.interaction) return;
+    const ds = this.interaction;
+    this.interaction = null;
+
+    if (ds.tempEl && ds.tempEl.parentNode) {
+      ds.tempEl.remove();
+    }
+
+    if (ds.mode === "region") {
+      if (ds.currentBox.w >= 0.04 && ds.currentBox.h >= 0.03 && this.callbacks.onRegionSelected) {
+        this.callbacks.onRegionSelected(ds.currentBox);
+      } else if (this.callbacks.onRegionCancelled) {
+        this.callbacks.onRegionCancelled();
+      }
+      return;
+    }
+
+    if (ds.mode === "crop") {
+      if (ds.currentBox.w >= 0.08 && ds.currentBox.h >= 0.08 && this.callbacks.onCropSelected) {
+        this.callbacks.onCropSelected(ds.currentBox);
+      } else if (this.callbacks.onCropCancelled) {
+        this.callbacks.onCropCancelled();
+      }
+      return;
+    }
+
+    if (ds.mode === "draw") {
+      if (ds.points.length >= 2 && this.callbacks.onFreehandComplete) {
+        this.callbacks.onFreehandComplete({
+          category: ds.category,
+          color: ds.color,
+          tool: ds.tool,
+          width: ds.width,
+          opacity: ds.opacity,
+          points: ds.points,
+        });
+      }
+      return;
+    }
+
+    if (ds.mode === "erase") {
+      if (ds.erasedIds.size > 0 && this.callbacks.onFreehandErase) {
+        this.callbacks.onFreehandErase(Array.from(ds.erasedIds));
+      }
+      return;
+    }
+
+    if (!ds.moved) return;
+
+    if (ds.mode === "move-anchor" || ds.mode === "resize-anchor") {
+      if (this.callbacks.onAnchorChange) {
+        this.callbacks.onAnchorChange(ds.id, ds.currentAnchor, ds.currentStrokes);
+      }
+      return;
+    }
+
+    if (ds.mode === "resize-box") {
+      if (this.callbacks.onBoxResizeEnd) {
+        this.callbacks.onBoxResizeEnd(ds.id, ds.currentBox, ds.currentStrokes);
+      }
+      return;
+    }
+
+    if (this.callbacks.onDragEnd) {
+      this.callbacks.onDragEnd(ds.id, ds.currentBox, ds.currentStrokes);
+    }
+  }
+}

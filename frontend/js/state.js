@@ -1,0 +1,1319 @@
+/**
+ * 墨伴 InkMate V2.0 多页笔记本状态管理与独立页撤销/重做历史栈模块
+ *
+ * 特点：
+ * 1. 支持多页笔记本 `pages[]` 与 `activePageIndex`，每页保留独立撤销/重做历史栈，彻底隔离防串页；
+ * 2. 100% 向后兼容所有单页属性（state.image / state.annotations / state.freehandStrokes /
+ *    state.visibleLayers / state.layerVisibility / state.imageUrl / state.imageId /
+ *    state.imageWidth / state.imageHeight / state.imageFilename）始终镜像当前激活页；
+ * 3. 支持 IndexedDB / .inkmate.json 工程快照导出与整本恢复。
+ */
+
+export const CATEGORY_ORDER = [
+  "correction",
+  "supplement",
+  "encouragement",
+  "inspiration",
+];
+
+// 与后端 backend/app/config.py 保持一致的高对比深墨水四色配置
+export const DEFAULT_CATEGORIES = {
+  correction: {
+    label: "红纠错",
+    color: "#C81E24",
+    bg: "rgba(200, 30, 36, 0.08)",
+    default_mark: "circle",
+  },
+  supplement: {
+    label: "蓝补充",
+    color: "#1D4ED8",
+    bg: "rgba(29, 78, 216, 0.08)",
+    default_mark: "underline",
+  },
+  encouragement: {
+    label: "绿鼓励",
+    color: "#15803D",
+    bg: "rgba(21, 128, 61, 0.08)",
+    default_mark: "check",
+  },
+  inspiration: {
+    label: "紫启发",
+    color: "#6D28D9",
+    bg: "rgba(109, 40, 217, 0.08)",
+    default_mark: "wavy",
+  },
+};
+
+export const DEFAULT_FONT_SIZE = 22;
+export const MIN_FONT_SIZE = 14;
+export const MAX_FONT_SIZE = 36;
+
+// 纯本地系统字体预设（零外链，SVG 预览与高清 Canvas 导出共用）
+export const FONT_PRESETS = {
+  kaiti: {
+    label: "学霸楷体",
+    family: '"KaiTi", "STKaiti", "Kaiti SC", "BiauKai", serif',
+  },
+  fangsong: {
+    label: "仿宋手写",
+    family: '"FangSong", "STFangsong", "Segoe Print", serif',
+  },
+  sans: {
+    label: "清晰印刷体",
+    family: '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif',
+  },
+};
+
+export function getFontFamilyByPreset(presetKey) {
+  return (FONT_PRESETS[presetKey] || FONT_PRESETS.kaiti).family;
+}
+
+export const MARK_TYPE_LABELS = {
+  circle: "手绘圈选",
+  underline: "下划线",
+  wavy: "波浪线",
+  check: "对勾",
+  bracket: "侧边括号",
+};
+
+const MAX_HISTORY_STEPS = 60;
+
+/** 深拷贝辅助函数 */
+export function deepClone(value) {
+  if (typeof structuredClone === "function") {
+    return structuredClone(value);
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
+/** 限制数值在安全区间 */
+export function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function defaultLayerVisibility() {
+  return {
+    correction: true,
+    supplement: true,
+    encouragement: true,
+    inspiration: true,
+  };
+}
+
+const VALID_MASTERY = new Set(["new", "fuzzy", "mastered"]);
+
+/** 规范化单条批注的考点标签（去空、去 # 前缀、去重、每条 <= 10 字、最多 3 个） */
+export function normalizeTags(rawTags) {
+  let list = [];
+  if (Array.isArray(rawTags)) {
+    list = rawTags;
+  } else if (typeof rawTags === "string") {
+    list = rawTags.split(/[,，、;\s]+/);
+  }
+  const seen = new Set();
+  const result = [];
+  for (const item of list) {
+    const clean = String(item ?? "")
+      .trim()
+      .replace(/^#+/, "")
+      .trim()
+      .slice(0, 10);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    result.push(clean);
+    if (result.length >= 3) break;
+  }
+  return result;
+}
+
+/**
+ * 规范化单条批注数据，防止缺失字段导致渲染或导出异常
+ */
+export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
+  const category = categories[raw?.category] ? raw.category : "supplement";
+  const catMeta = categories[category] || DEFAULT_CATEGORIES.supplement;
+
+  const anchor = {
+    x: clamp(Number(raw?.anchor?.x ?? 0.2), 0.01, 0.95),
+    y: clamp(Number(raw?.anchor?.y ?? 0.2), 0.01, 0.95),
+    w: clamp(Number(raw?.anchor?.w ?? 0.16), 0.02, 0.95),
+    h: clamp(Number(raw?.anchor?.h ?? 0.05), 0.02, 0.95),
+  };
+
+  const box = {
+    x: clamp(Number(raw?.box?.x ?? 0.62), 0.01, 0.95),
+    y: clamp(Number(raw?.box?.y ?? 0.2), 0.01, 0.95),
+    w: clamp(Number(raw?.box?.w ?? 0.26), 0.08, 0.95),
+    h: clamp(Number(raw?.box?.h ?? 0.09), 0.04, 0.95),
+  };
+
+  const strokes = Array.isArray(raw?.strokes)
+    ? raw.strokes
+        .filter((s) => s && Array.isArray(s.points) && s.points.length >= 2)
+        .map((s) => ({
+          kind: String(s.kind || "line"),
+          points: s.points.map((pt) => [
+            clamp(Number(pt[0] ?? 0), 0, 1),
+            clamp(Number(pt[1] ?? 0), 0, 1),
+          ]),
+          width: Number(s.width ?? 2.2),
+          opacity: clamp(Number(s.opacity ?? 0.9), 0.1, 1),
+          taper: s.taper !== false,
+        }))
+    : [];
+
+  const followups = Array.isArray(raw?.followups)
+    ? raw.followups
+        .filter((item) => item && typeof item.text === "string")
+        .map((item) => ({
+          role: item.role === "user" ? "user" : "assistant",
+          text: String(item.text),
+        }))
+    : [];
+
+  const rawMastery = String(raw?.mastery || "new").trim().toLowerCase();
+  const mastery = VALID_MASTERY.has(rawMastery) ? rawMastery : "new";
+
+  return {
+    id: String(raw?.id || `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+    category,
+    color: String(raw?.color || catMeta.color),
+    text: String(raw?.text ?? ""),
+    visible: raw?.visible !== false,
+    mark_type: MARK_TYPE_LABELS[raw?.mark_type] ? raw.mark_type : catMeta.default_mark || "circle",
+    font_size: clamp(Math.round(Number(raw?.font_size ?? DEFAULT_FONT_SIZE)), MIN_FONT_SIZE, MAX_FONT_SIZE),
+    rotation: clamp(Number(raw?.rotation ?? 0), -6, 6),
+    anchor,
+    box,
+    strokes,
+    followups,
+    tags: normalizeTags(raw?.tags),
+    mastery,
+    source: String(raw?.source || "mock"),
+  };
+}
+
+/** 规范化单条自由手绘笔迹 */
+export function normalizeFreehandStroke(raw, categories = DEFAULT_CATEGORIES) {
+  const category = categories[raw?.category] ? raw.category : "correction";
+  const catMeta = categories[category] || DEFAULT_CATEGORIES.correction;
+  const tool = raw?.tool === "highlighter" ? "highlighter" : "pen";
+  const points = Array.isArray(raw?.points)
+    ? raw.points.map((pt) => [clamp(Number(pt[0] ?? 0), 0, 1), clamp(Number(pt[1] ?? 0), 0, 1)])
+    : [];
+
+  return {
+    id: String(raw?.id || `fh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+    category,
+    color: String(raw?.color || catMeta.color),
+    tool,
+    width: Number(raw?.width ?? (tool === "highlighter" ? 15 : 3.0)),
+    opacity: clamp(Number(raw?.opacity ?? (tool === "highlighter" ? 0.34 : 0.94)), 0.1, 1),
+    points,
+  };
+}
+
+/** 规范化单页笔记本对象 */
+function createNormalizedPage(raw, categories = DEFAULT_CATEGORIES) {
+  const annotations = Array.isArray(raw?.annotations)
+    ? raw.annotations.map((a) => normalizeAnnotation(a, categories))
+    : [];
+  const freehandStrokes = Array.isArray(raw?.freehandStrokes)
+    ? raw.freehandStrokes
+        .map((s) => normalizeFreehandStroke(s, categories))
+        .filter((s) => s.points.length >= 2)
+    : [];
+
+  const lv = raw?.layerVisibility || raw?.visibleLayers;
+  const layerVisibility = {
+    correction: lv?.correction !== false,
+    supplement: lv?.supplement !== false,
+    encouragement: lv?.encouragement !== false,
+    inspiration: lv?.inspiration !== false,
+  };
+
+  const imageDataUrl = String(raw?.imageDataUrl || "");
+  const imageUrl = String(raw?.imageUrl || raw?.objectUrl || imageDataUrl);
+
+  const initialHistory =
+    Array.isArray(raw?.history) && raw.history.length > 0
+      ? deepClone(raw.history)
+      : [{ annotations: deepClone(annotations), freehandStrokes: deepClone(freehandStrokes) }];
+
+  const historyIndex =
+    typeof raw?.historyIndex === "number"
+      ? clamp(raw.historyIndex, 0, initialHistory.length - 1)
+      : initialHistory.length - 1;
+
+  return {
+    id: String(raw?.id || `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
+    filename: String(raw?.filename || raw?.fileName || "未命名笔记.png"),
+    pageSummary: String(raw?.pageSummary || raw?.page_summary || "").replace(/\s+/g, " ").trim().slice(0, 18),
+    imageDataUrl,
+    imageUrl,
+    imageId: String(raw?.imageId || raw?.image_id || ""),
+    imageWidth: Math.max(100, Number(raw?.imageWidth || raw?.width) || 1200),
+    imageHeight: Math.max(100, Number(raw?.imageHeight || raw?.height) || 1600),
+    gridRows: Number(raw?.gridRows || raw?.grid_rows) || 64,
+    gridCols: Number(raw?.gridCols || raw?.grid_cols) || 48,
+    annotations,
+    freehandStrokes,
+    layerVisibility,
+    subject: String(raw?.subject || "general"),
+    style: String(raw?.style || "gentle"),
+    customHint: String(raw?.customHint || "").slice(0, 120),
+    lastRunMode: String(raw?.lastRunMode || "mock"),
+    lastRunModel: String(raw?.lastRunModel || ""),
+    history: initialHistory,
+    historyIndex,
+    createdAt: Number(raw?.createdAt) || Date.now(),
+  };
+}
+
+class AppStore {
+  constructor() {
+    this.listeners = new Set();
+    this.state = {
+      mode: "mock",
+      configuredMode: "gemini",
+      geminiConfigured: false,
+      geminiModel: "gemini-3.5-flash-lite",
+      geminiDeepModel: "gemini-3.8-flash",
+      openaiConfigured: false,
+      openaiModel: "gpt-4o-mini",
+      analyzeMode: "auto", // auto | gemini | gemini_deep | openai | mock
+      subject: "general",
+      style: "gentle",
+      customHint: "",
+      fontPreset: "kaiti",
+      showArrows: false, // 默认彻底隐藏碍眼引导箭头，用户可通过顶部小开关按需开启
+      activeTool: "select", // select | region | crop | pen | highlighter | eraser
+      drawCategory: "correction",
+      subjects: {},
+      styles: {},
+      lastRunModel: "",
+      backendConnected: false,
+      categories: deepClone(DEFAULT_CATEGORIES),
+
+      // V2.3 AI 调用耗时与 Token 透明统计
+      usageStats: {
+        calls: 0,
+        totalElapsedMs: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        hasEstimated: false,
+      },
+
+      // V2.0 多页笔记本核心数组与当前激活页索引
+      pages: [],
+      activePageIndex: -1,
+
+      // 当前激活页的向后兼容镜像字段
+      image: null, // { image_id, width, height, grid_rows, grid_cols, objectUrl, fileName }
+      imageUrl: "",
+      imageId: "",
+      imageWidth: 0,
+      imageHeight: 0,
+      imageFilename: "",
+      annotations: [],
+      freehandStrokes: [],
+      selectedId: null,
+      visibleLayers: defaultLayerVisibility(),
+      layerVisibility: defaultLayerVisibility(),
+
+      compareOriginal: false,
+      clozeMode: false, // V3.0 挖空遮罩自测模式
+      revealedClozeIds: [], // 当前页已揭晓的批注 ID 列表
+      zoom: 1,
+      isLoading: false,
+      loadingText: "",
+    };
+
+    // 当前激活页的撤销/重做历史栈引用（随切页独立切换，绝不串页）
+    this.history = [];
+    this.historyIndex = -1;
+  }
+
+  /** 订阅状态变更 */
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /** 通知全部订阅者 */
+  notify(reason = "update") {
+    for (const fn of this.listeners) {
+      fn(this.state, reason);
+    }
+  }
+
+  /** 获取当前激活页对象 */
+  getActivePage() {
+    const idx = this.state.activePageIndex;
+    if (idx < 0 || idx >= this.state.pages.length) return null;
+    return this.state.pages[idx];
+  }
+
+  /** 按 pageId 查找页对象及其索引 */
+  findPageById(pageId) {
+    if (!pageId) return null;
+    const idx = this.state.pages.findIndex((p) => p.id === pageId);
+    if (idx === -1) return null;
+    return { page: this.state.pages[idx], index: idx };
+  }
+
+  /** 把当前顶层镜像状态写回 pages[activePageIndex]，保证切页/导出前数据 100% 同步 */
+  _flushActivePageFromState() {
+    const page = this.getActivePage();
+    if (!page) return;
+    page.annotations = this.state.annotations;
+    page.freehandStrokes = this.state.freehandStrokes;
+    page.layerVisibility = { ...this.state.visibleLayers };
+    page.subject = this.state.subject;
+    page.style = this.state.style;
+    page.customHint = this.state.customHint;
+    page.lastRunMode = this.state.mode;
+    page.lastRunModel = this.state.lastRunModel;
+    page.history = this.history;
+    page.historyIndex = this.historyIndex;
+
+    if (this.state.image) {
+      page.imageId = this.state.image.image_id || page.imageId;
+      page.imageWidth = this.state.image.width || page.imageWidth;
+      page.imageHeight = this.state.image.height || page.imageHeight;
+      page.gridRows = this.state.image.grid_rows || page.gridRows;
+      page.gridCols = this.state.image.grid_cols || page.gridCols;
+      page.filename = this.state.image.fileName || page.filename;
+      page.imageUrl = this.state.image.objectUrl || page.imageUrl;
+    }
+  }
+
+  /** 将当前 pages[activePageIndex] 完整镜像到顶层 state 字段 */
+  _loadActivePageIntoState() {
+    const page = this.getActivePage();
+    if (!page) {
+      this.state.image = null;
+      this.state.imageUrl = "";
+      this.state.imageId = "";
+      this.state.imageWidth = 0;
+      this.state.imageHeight = 0;
+      this.state.imageFilename = "";
+      this.state.annotations = [];
+      this.state.freehandStrokes = [];
+      this.state.selectedId = null;
+      const lv = defaultLayerVisibility();
+      this.state.visibleLayers = lv;
+      this.state.layerVisibility = lv;
+      this.state.compareOriginal = false;
+      this.state.activeTool = "select";
+      this.history = [];
+      this.historyIndex = -1;
+      return;
+    }
+
+    const displayUrl = page.imageUrl || page.imageDataUrl;
+    this.state.image = {
+      image_id: page.imageId,
+      width: page.imageWidth,
+      height: page.imageHeight,
+      grid_rows: page.gridRows,
+      grid_cols: page.gridCols,
+      objectUrl: displayUrl,
+      fileName: page.filename,
+    };
+    this.state.imageUrl = displayUrl;
+    this.state.imageId = page.imageId;
+    this.state.imageWidth = page.imageWidth;
+    this.state.imageHeight = page.imageHeight;
+    this.state.imageFilename = page.filename;
+
+    this.state.annotations = page.annotations;
+    this.state.freehandStrokes = page.freehandStrokes;
+    this.state.selectedId = null;
+
+    const lv = { ...defaultLayerVisibility(), ...page.layerVisibility };
+    this.state.visibleLayers = lv;
+    this.state.layerVisibility = lv;
+
+    this.state.subject = page.subject || this.state.subject;
+    this.state.style = page.style || this.state.style;
+    this.state.customHint = page.customHint || "";
+    this.state.lastRunModel = page.lastRunModel || this.state.lastRunModel;
+    this.state.compareOriginal = false;
+    this.state.revealedClozeIds = [];
+
+    this.history = page.history;
+    this.historyIndex = page.historyIndex;
+  }
+
+  /** 释放单个页面持有的独立 blob: ObjectURL */
+  _revokePageBlobUrl(page) {
+    if (!page?.imageUrl || !page.imageUrl.startsWith("blob:")) return;
+    const stillUsedElsewhere = this.state.pages.some(
+      (p) => p !== page && p.imageUrl === page.imageUrl
+    );
+    if (!stillUsedElsewhere) {
+      try {
+        URL.revokeObjectURL(page.imageUrl);
+      } catch {
+        // 忽略释放异常
+      }
+    }
+  }
+
+  /** 更新健康检查信息与四色/学科/风格/多模型元数据 */
+  setHealthInfo({
+    connected,
+    mode,
+    configuredMode,
+    geminiConfigured,
+    geminiModel,
+    geminiDeepModel,
+    openaiConfigured,
+    openaiModel,
+    categories,
+    subjects,
+    styles,
+  }) {
+    this.state.backendConnected = Boolean(connected);
+    if (mode) this.state.mode = mode;
+    if (configuredMode) this.state.configuredMode = configuredMode;
+    if (typeof geminiConfigured === "boolean") {
+      this.state.geminiConfigured = geminiConfigured;
+    }
+    if (geminiModel) this.state.geminiModel = geminiModel;
+    if (geminiDeepModel) this.state.geminiDeepModel = geminiDeepModel;
+    if (typeof openaiConfigured === "boolean") {
+      this.state.openaiConfigured = openaiConfigured;
+    }
+    if (openaiModel) this.state.openaiModel = openaiModel;
+    if (categories && typeof categories === "object") {
+      const merged = deepClone(DEFAULT_CATEGORIES);
+      for (const key of CATEGORY_ORDER) {
+        if (categories[key]) {
+          merged[key] = { ...merged[key], ...categories[key] };
+        }
+      }
+      this.state.categories = merged;
+    }
+    if (subjects && typeof subjects === "object") {
+      this.state.subjects = deepClone(subjects);
+    }
+    if (styles && typeof styles === "object") {
+      this.state.styles = deepClone(styles);
+    }
+    this.notify("health");
+  }
+
+  /** 设置用户在顶部下拉框选中的分析模式 */
+  setAnalyzeMode(mode) {
+    const allowed = new Set(["auto", "gemini", "gemini_deep", "openai", "mock"]);
+    if (!allowed.has(mode)) return;
+    this.state.analyzeMode = mode;
+    this.notify("health");
+  }
+
+  /** 切换当前画布 6 模式互斥工具：select | region | crop | pen | highlighter | eraser */
+  setActiveTool(tool) {
+    const allowed = new Set(["select", "region", "crop", "pen", "highlighter", "eraser"]);
+    if (!allowed.has(tool)) return;
+    if (this.state.activeTool === tool) return;
+    this.state.activeTool = tool;
+    if (tool !== "select" && this.state.selectedId) {
+      this.state.selectedId = null;
+    }
+    this.notify("tool");
+  }
+
+  /** V2.3 累加一次 AI 调用耗时与 Token 用量统计 */
+  recordUsage(usage, elapsedMs = 0) {
+    const u = usage && typeof usage === "object" ? usage : {};
+    const inTok = Math.max(0, Number(u.input_tokens) || 0);
+    const outTok = Math.max(0, Number(u.output_tokens) || 0);
+    const totalTok = Math.max(inTok + outTok, Number(u.total_tokens) || 0);
+    const ms = Math.max(0, Number(elapsedMs) || 0);
+
+    this.state.usageStats.calls += 1;
+    this.state.usageStats.totalElapsedMs += ms;
+    this.state.usageStats.inputTokens += inTok;
+    this.state.usageStats.outputTokens += outTok;
+    this.state.usageStats.totalTokens += totalTok;
+    if (u.estimated) {
+      this.state.usageStats.hasEstimated = true;
+    }
+    this.notify("usage");
+  }
+
+  /** V2.2 替换指定页的原图（用于 90° 旋转或手动裁边后清除旧不匹配坐标的批注并更新尺寸） */
+  replacePageImage(pageId, { imageUrl, imageDataUrl = "", width, height, filename }) {
+    const found = this.findPageById(pageId);
+    if (!found) return false;
+    const { page } = found;
+    this._flushActivePageFromState();
+    this._revokePageBlobUrl(page);
+
+    page.imageUrl = imageUrl || imageDataUrl;
+    page.imageDataUrl = imageDataUrl || "";
+    page.imageId = "";
+    page.imageWidth = Math.max(100, Number(width) || page.imageWidth);
+    page.imageHeight = Math.max(100, Number(height) || page.imageHeight);
+    if (filename) page.filename = filename;
+    // 旋转/裁边后旧坐标已不再对齐，清空旧批注与自由手绘并重置本页历史栈
+    page.annotations = [];
+    page.freehandStrokes = [];
+    page.history = [{ annotations: [], freehandStrokes: [] }];
+    page.historyIndex = 0;
+
+    if (this.getActivePage()?.id === page.id) {
+      this._loadActivePageIntoState();
+      this.notify("page");
+    } else {
+      this.notify("pages-meta");
+    }
+    return true;
+  }
+
+  /** 切换自由手绘笔归属的四色图层 */
+  setDrawCategory(category) {
+    if (!this.state.categories[category]) return;
+    this.state.drawCategory = category;
+    this.notify("tool");
+  }
+
+  /** 设置学科预设 */
+  setSubject(subject) {
+    this.state.subject = subject || "general";
+    this._flushActivePageFromState();
+    this.notify("prefs");
+  }
+
+  /** 设置风格预设 */
+  setStyle(style) {
+    this.state.style = style || "gentle";
+    this._flushActivePageFromState();
+    this.notify("prefs");
+  }
+
+  /** 设置自定义补充要求 */
+  setCustomHint(customHint) {
+    this.state.customHint = String(customHint || "").slice(0, 120);
+    this._flushActivePageFromState();
+  }
+
+  /** 切换本地手写/印刷字体预设，实时驱动画布重绘 */
+  setFontPreset(presetKey) {
+    if (!FONT_PRESETS[presetKey]) return;
+    if (this.state.fontPreset === presetKey) return;
+    this.state.fontPreset = presetKey;
+    this.notify("font");
+  }
+
+  /** 切换是否显示批注引导箭头（默认 false 保持纯净无杂线纸面） */
+  toggleShowArrows() {
+    this.state.showArrows = !this.state.showArrows;
+    this.notify("arrows");
+  }
+
+  /** 设置是否显示引导箭头 */
+  setShowArrows(flag) {
+    const next = Boolean(flag);
+    if (this.state.showArrows === next) return;
+    this.state.showArrows = next;
+    this.notify("arrows");
+  }
+
+  // ==================== V3.0 挖空遮罩自测与跨页掌握度打卡 ====================
+
+  setClozeMode(enabled) {
+    const next = Boolean(enabled) && Boolean(this.state.image);
+    if (this.state.clozeMode === next) return;
+    this.state.clozeMode = next;
+    this.state.revealedClozeIds = [];
+    if (next) {
+      this.state.activeTool = "select";
+      this.state.compareOriginal = false;
+      this.state.selectedId = null;
+    }
+    this.notify("cloze");
+  }
+
+  toggleClozeReveal(id) {
+    if (!id) return;
+    const set = new Set(this.state.revealedClozeIds);
+    if (set.has(id)) {
+      set.delete(id);
+    } else {
+      set.add(id);
+    }
+    this.state.revealedClozeIds = Array.from(set);
+    this.notify("cloze");
+  }
+
+  revealAllCloze() {
+    const visibleIds = this.getVisibleAnnotations().map((a) => a.id);
+    this.state.revealedClozeIds = visibleIds;
+    this.notify("cloze");
+  }
+
+  hideAllCloze() {
+    this.state.revealedClozeIds = [];
+    this.notify("cloze");
+  }
+
+  /** 支持跨页实时更新单条批注掌握度（new / fuzzy / mastered） */
+  updateAnnotationMastery(pageIndex, annId, nextMastery) {
+    const mastery = VALID_MASTERY.has(nextMastery) ? nextMastery : "new";
+    const page = this.state.pages[pageIndex];
+    if (!page) return false;
+    const target = (page.annotations || []).find((a) => a.id === annId);
+    if (!target) return false;
+    target.mastery = mastery;
+
+    const snap = page.history?.[page.historyIndex];
+    const snapAnn = snap?.annotations?.find((a) => a.id === annId);
+    if (snapAnn) snapAnn.mastery = mastery;
+
+    if (pageIndex === this.state.activePageIndex) {
+      const liveAnn = this.getAnnotationById(annId);
+      if (liveAnn) liveAnn.mastery = mastery;
+    }
+    this.notify("mastery");
+    return true;
+  }
+
+  /** 汇总整本所有不重复考点标签（按出现频次降序） */
+  getAllNotebookTags() {
+    const counter = new Map();
+    for (const page of this.state.pages) {
+      for (const ann of page.annotations || []) {
+        for (const tag of ann.tags || []) {
+          counter.set(tag, (counter.get(tag) || 0) + 1);
+        }
+      }
+    }
+    return Array.from(counter.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
+      .map(([tag, count]) => ({ tag, count }));
+  }
+
+  /** 设置加载中状态 */
+  setLoading(isLoading, loadingText = "正在处理中…") {
+    this.state.isLoading = isLoading;
+    this.state.loadingText = loadingText;
+    this.notify("loading");
+  }
+
+  // ==================== V2.0 多页笔记本核心操作 ====================
+
+  /**
+   * 新增一页笔记（默认追加到末尾并切换激活）
+   */
+  addPage(pageData, { switchTo = true } = {}) {
+    this._flushActivePageFromState();
+    const page = createNormalizedPage(
+      {
+        subject: this.state.subject,
+        style: this.state.style,
+        customHint: this.state.customHint,
+        ...pageData,
+      },
+      this.state.categories
+    );
+    this.state.pages.push(page);
+    if (switchTo || this.state.activePageIndex < 0) {
+      this.state.activePageIndex = this.state.pages.length - 1;
+      this._loadActivePageIntoState();
+      this.notify("page");
+    } else {
+      this.notify("pages-meta");
+    }
+    return page;
+  }
+
+  /** 切换到指定索引的笔记页（每页保留独立撤销栈） */
+  switchPage(index) {
+    const targetIdx = Number(index);
+    if (
+      !Number.isInteger(targetIdx) ||
+      targetIdx < 0 ||
+      targetIdx >= this.state.pages.length ||
+      targetIdx === this.state.activePageIndex
+    ) {
+      return false;
+    }
+    this._flushActivePageFromState();
+    this.state.activePageIndex = targetIdx;
+    this._loadActivePageIntoState();
+    this.notify("page");
+    return true;
+  }
+
+  /** 上下调整页面顺序（delta = -1 上移，+1 下移） */
+  movePage(index, delta) {
+    const targetIdx = index + delta;
+    if (
+      index < 0 ||
+      index >= this.state.pages.length ||
+      targetIdx < 0 ||
+      targetIdx >= this.state.pages.length
+    ) {
+      return false;
+    }
+    this._flushActivePageFromState();
+    const activePageId = this.getActivePage()?.id;
+    const [moved] = this.state.pages.splice(index, 1);
+    this.state.pages.splice(targetIdx, 0, moved);
+    if (activePageId) {
+      this.state.activePageIndex = this.state.pages.findIndex((p) => p.id === activePageId);
+    }
+    this.notify("pages-meta");
+    return true;
+  }
+
+  /** 删除指定页，自动清理该页 ObjectURL 并安全切换邻近页 */
+  deletePage(index) {
+    if (index < 0 || index >= this.state.pages.length) return false;
+    this._flushActivePageFromState();
+    const [removed] = this.state.pages.splice(index, 1);
+    this._revokePageBlobUrl(removed);
+
+    if (this.state.pages.length === 0) {
+      this.state.activePageIndex = -1;
+      this._loadActivePageIntoState();
+      this.notify("notebook");
+      return true;
+    }
+
+    if (this.state.activePageIndex === index) {
+      this.state.activePageIndex = Math.min(index, this.state.pages.length - 1);
+      this._loadActivePageIntoState();
+      this.notify("page");
+    } else {
+      if (this.state.activePageIndex > index) {
+        this.state.activePageIndex -= 1;
+      }
+      this.notify("pages-meta");
+    }
+    return true;
+  }
+
+  /** 后台压缩完成后静默回填页面持久化的 imageDataUrl */
+  updatePageImageDataUrl(pageId, dataUrl) {
+    const found = this.findPageById(pageId);
+    if (!found || !dataUrl) return;
+    found.page.imageDataUrl = dataUrl;
+    this.notify("persist-only");
+  }
+
+  /** 从 IndexedDB 或 .inkmate.json 工程数据整本恢复多页笔记本 */
+  hydrateNotebook(notebookData) {
+    if (!notebookData || !Array.isArray(notebookData.pages) || notebookData.pages.length === 0) {
+      return false;
+    }
+    // 释放旧页面持有的全部 blob URL
+    for (const oldPage of this.state.pages) {
+      this._revokePageBlobUrl(oldPage);
+    }
+
+    if (notebookData.fontPreset && FONT_PRESETS[notebookData.fontPreset]) {
+      this.state.fontPreset = notebookData.fontPreset;
+    }
+    this.state.showArrows = Boolean(notebookData.showArrows);
+    if (notebookData.usageStats && typeof notebookData.usageStats === "object") {
+      this.state.usageStats = {
+        calls: Math.max(0, Number(notebookData.usageStats.calls) || 0),
+        totalElapsedMs: Math.max(0, Number(notebookData.usageStats.totalElapsedMs) || 0),
+        inputTokens: Math.max(0, Number(notebookData.usageStats.inputTokens) || 0),
+        outputTokens: Math.max(0, Number(notebookData.usageStats.outputTokens) || 0),
+        totalTokens: Math.max(0, Number(notebookData.usageStats.totalTokens) || 0),
+        hasEstimated: Boolean(notebookData.usageStats.hasEstimated),
+      };
+    }
+
+    this.state.pages = notebookData.pages.map((p) =>
+      createNormalizedPage(p, this.state.categories)
+    );
+    this.state.activePageIndex = clamp(
+      Number(notebookData.activePageIndex ?? 0),
+      0,
+      this.state.pages.length - 1
+    );
+    this._loadActivePageIntoState();
+    this.notify("notebook");
+    return true;
+  }
+
+  /** 导出可供 IndexedDB、.inkmate.json 与本地磁盘保险箱持久化的干净多页快照 */
+  exportNotebookSnapshot() {
+    this._flushActivePageFromState();
+    const serializablePages = this.state.pages.map((page) => ({
+      id: page.id,
+      filename: page.filename,
+      pageSummary: page.pageSummary || "",
+      imageDataUrl: page.imageDataUrl || (page.imageUrl.startsWith("data:image/") ? page.imageUrl : ""),
+      imageUrl: page.imageDataUrl || (page.imageUrl.startsWith("data:image/") ? page.imageUrl : ""),
+      imageId: page.imageId,
+      imageWidth: page.imageWidth,
+      imageHeight: page.imageHeight,
+      gridRows: page.gridRows,
+      gridCols: page.gridCols,
+      annotations: deepClone(page.annotations),
+      freehandStrokes: deepClone(page.freehandStrokes),
+      layerVisibility: { ...page.layerVisibility },
+      subject: page.subject,
+      style: page.style,
+      customHint: page.customHint,
+      lastRunMode: page.lastRunMode,
+      lastRunModel: page.lastRunModel,
+      createdAt: page.createdAt,
+    }));
+
+    return {
+      version: "3.0",
+      app: "InkMate",
+      activePageIndex: this.state.activePageIndex,
+      fontPreset: this.state.fontPreset,
+      showArrows: Boolean(this.state.showArrows),
+      usageStats: { ...this.state.usageStats },
+      pages: serializablePages,
+    };
+  }
+
+  /** 清空整本笔记，释放所有资源回到空态 */
+  clearNotebook() {
+    for (const oldPage of this.state.pages) {
+      this._revokePageBlobUrl(oldPage);
+    }
+    this.state.pages = [];
+    this.state.activePageIndex = -1;
+    this.state.usageStats = {
+      calls: 0,
+      totalElapsedMs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      hasEstimated: false,
+    };
+    this._loadActivePageIntoState();
+    this.notify("notebook");
+  }
+
+  /** 向后兼容旧单页接口：添加为新页并切换激活 */
+  setImageSource({ objectUrl, fileName, width, height, image_id = "", grid_rows = 64, grid_cols = 48, imageDataUrl = "" }) {
+    return this.addPage(
+      {
+        filename: fileName,
+        imageUrl: objectUrl,
+        imageDataUrl,
+        imageId: image_id,
+        imageWidth: width,
+        imageHeight: height,
+        gridRows: grid_rows,
+        gridCols: grid_cols,
+      },
+      { switchTo: true }
+    );
+  }
+
+  /**
+   * 填充后端分析返回的元数据与初始批注
+   * 支持指定 targetPageId，确保在分析期间切换页面时结果精准落回原请求页，绝不串页！
+   */
+  applyAnalysisResult(payload, targetPageId = null) {
+    if (payload?.categories) {
+      this.setHealthInfo({
+        connected: true,
+        mode: payload.mode || this.state.mode,
+        categories: payload.categories,
+      });
+    } else if (payload?.mode) {
+      this.state.mode = payload.mode;
+    }
+
+    const found = targetPageId ? this.findPageById(targetPageId) : null;
+    const targetPage = found ? found.page : this.getActivePage();
+    if (!targetPage) return;
+
+    if (payload?.image) {
+      targetPage.imageId = payload.image.image_id || targetPage.imageId;
+      targetPage.imageWidth = payload.image.width || targetPage.imageWidth;
+      targetPage.imageHeight = payload.image.height || targetPage.imageHeight;
+      targetPage.gridRows = payload.image.grid_rows || 64;
+      targetPage.gridCols = payload.image.grid_cols || 48;
+    }
+
+    const list = Array.isArray(payload?.annotations)
+      ? payload.annotations.map((item) => normalizeAnnotation(item, this.state.categories))
+      : [];
+
+    targetPage.annotations = list;
+    const summaryText = String(payload?.page_summary || "").replace(/\s+/g, " ").trim().slice(0, 18);
+    if (summaryText) {
+      targetPage.pageSummary = summaryText;
+    }
+    targetPage.lastRunMode = payload?.mode || this.state.mode;
+    targetPage.lastRunModel = String(payload?.model || "");
+    targetPage.history = [
+      {
+        annotations: deepClone(list),
+        freehandStrokes: deepClone(targetPage.freehandStrokes),
+      },
+    ];
+    targetPage.historyIndex = 0;
+
+    // 仅当目标页仍是当前激活页时才更新当前画布镜像
+    const isCurrentActive = this.getActivePage()?.id === targetPage.id;
+    if (isCurrentActive) {
+      if (payload?.model) {
+        this.state.lastRunModel = String(payload.model);
+      }
+      this._loadActivePageIntoState();
+      this.notify("annotations");
+    } else {
+      this.notify("pages-meta");
+    }
+  }
+
+  // ==================== 当前页独立快照撤销/重做栈 ====================
+
+  resetHistory(annotationsSnapshot, freehandSnapshot = []) {
+    this.history = [
+      {
+        annotations: deepClone(annotationsSnapshot),
+        freehandStrokes: deepClone(freehandSnapshot),
+      },
+    ];
+    this.historyIndex = 0;
+    this._flushActivePageFromState();
+  }
+
+  commitSnapshot() {
+    if (!this.getActivePage()) return;
+    const snap = {
+      annotations: deepClone(this.state.annotations),
+      freehandStrokes: deepClone(this.state.freehandStrokes),
+    };
+    if (this.historyIndex < this.history.length - 1) {
+      this.history = this.history.slice(0, this.historyIndex + 1);
+    }
+    this.history.push(snap);
+    if (this.history.length > MAX_HISTORY_STEPS) {
+      this.history.shift();
+    }
+    this.historyIndex = this.history.length - 1;
+    this._flushActivePageFromState();
+  }
+
+  canUndo() {
+    return this.historyIndex > 0;
+  }
+
+  canRedo() {
+    return this.historyIndex >= 0 && this.historyIndex < this.history.length - 1;
+  }
+
+  undo() {
+    if (!this.canUndo()) return false;
+    this.historyIndex -= 1;
+    const snap = this.history[this.historyIndex];
+    this.state.annotations = deepClone(snap.annotations);
+    this.state.freehandStrokes = deepClone(snap.freehandStrokes || []);
+    if (this.state.selectedId && !this.getAnnotationById(this.state.selectedId)) {
+      this.state.selectedId = null;
+    }
+    this._flushActivePageFromState();
+    this.notify("history");
+    return true;
+  }
+
+  redo() {
+    if (!this.canRedo()) return false;
+    this.historyIndex += 1;
+    const snap = this.history[this.historyIndex];
+    this.state.annotations = deepClone(snap.annotations);
+    this.state.freehandStrokes = deepClone(snap.freehandStrokes || []);
+    if (this.state.selectedId && !this.getAnnotationById(this.state.selectedId)) {
+      this.state.selectedId = null;
+    }
+    this._flushActivePageFromState();
+    this.notify("history");
+    return true;
+  }
+
+  // ==================== 单页批注与自由笔迹增删改 ====================
+
+  getAnnotationById(id) {
+    return this.state.annotations.find((item) => item.id === id) || null;
+  }
+
+  getSelectedAnnotation() {
+    return this.state.selectedId ? this.getAnnotationById(this.state.selectedId) : null;
+  }
+
+  selectAnnotation(id) {
+    if (this.state.selectedId === id) return;
+    this.state.selectedId = id || null;
+    this.notify("selection");
+  }
+
+  updateAnnotation(id, patch, { recordHistory = true, reason = "annotations" } = {}) {
+    const idx = this.state.annotations.findIndex((item) => item.id === id);
+    if (idx === -1) return null;
+
+    const current = this.state.annotations[idx];
+    const next = {
+      ...current,
+      ...patch,
+      anchor: patch.anchor ? { ...current.anchor, ...patch.anchor } : current.anchor,
+      box: patch.box ? { ...current.box, ...patch.box } : current.box,
+    };
+
+    if (patch.category && !patch.color && this.state.categories[patch.category]) {
+      next.color = this.state.categories[patch.category].color;
+    }
+
+    this.state.annotations[idx] = next;
+    this._flushActivePageFromState();
+    if (recordHistory) {
+      this.commitSnapshot();
+    }
+    this.notify(reason);
+    return next;
+  }
+
+  addAnnotation(rawAnnotation) {
+    const normalized = normalizeAnnotation(rawAnnotation, this.state.categories);
+    this.state.annotations.push(normalized);
+    this.state.visibleLayers[normalized.category] = true;
+    this.state.layerVisibility[normalized.category] = true;
+    this.state.compareOriginal = false;
+    this.state.selectedId = normalized.id;
+    this.commitSnapshot();
+    this.notify("annotations");
+    return normalized;
+  }
+
+  appendAnnotations(rawAnnotations, targetPageId = null) {
+    if (!Array.isArray(rawAnnotations) || rawAnnotations.length === 0) return [];
+    const added = rawAnnotations.map((item) =>
+      normalizeAnnotation(item, this.state.categories)
+    );
+
+    const found = targetPageId ? this.findPageById(targetPageId) : null;
+    const activePage = this.getActivePage();
+    if (found && activePage && found.page.id !== activePage.id) {
+      // 用户在局部精批等待期间切走了页面，精准追加到原页不串页
+      found.page.annotations.push(...added);
+      found.page.history.push({
+        annotations: deepClone(found.page.annotations),
+        freehandStrokes: deepClone(found.page.freehandStrokes),
+      });
+      found.page.historyIndex = found.page.history.length - 1;
+      this.notify("pages-meta");
+      return added;
+    }
+
+    for (const item of added) {
+      this.state.annotations.push(item);
+      this.state.visibleLayers[item.category] = true;
+      this.state.layerVisibility[item.category] = true;
+    }
+    this.state.compareOriginal = false;
+    this.state.selectedId = added[0].id;
+    this.commitSnapshot();
+    this.notify("annotations");
+    return added;
+  }
+
+  appendFollowupMessage(annId, { role, text }) {
+    const ann = this.getAnnotationById(annId);
+    if (!ann) return null;
+    if (!Array.isArray(ann.followups)) {
+      ann.followups = [];
+    }
+    const entry = {
+      role: role === "user" ? "user" : "assistant",
+      text: String(text || ""),
+    };
+    ann.followups.push(entry);
+    if (this.historyIndex >= 0 && this.history[this.historyIndex]) {
+      const snapAnn = this.history[this.historyIndex].annotations.find((a) => a.id === annId);
+      if (snapAnn) {
+        if (!Array.isArray(snapAnn.followups)) snapAnn.followups = [];
+        snapAnn.followups.push({ ...entry });
+      }
+    }
+    this._flushActivePageFromState();
+    this.notify("followup");
+    return entry;
+  }
+
+  addFreehandStroke(rawStroke) {
+    const stroke = normalizeFreehandStroke(rawStroke, this.state.categories);
+    if (stroke.points.length < 2) return null;
+    this.state.freehandStrokes.push(stroke);
+    this.state.visibleLayers[stroke.category] = true;
+    this.state.layerVisibility[stroke.category] = true;
+    this.state.compareOriginal = false;
+    this.commitSnapshot();
+    this.notify("freehand");
+    return stroke;
+  }
+
+  removeFreehandStrokes(idSetOrArray) {
+    const ids = new Set(idSetOrArray || []);
+    if (ids.size === 0) return 0;
+    const before = this.state.freehandStrokes.length;
+    this.state.freehandStrokes = this.state.freehandStrokes.filter((s) => !ids.has(s.id));
+    const removed = before - this.state.freehandStrokes.length;
+    if (removed > 0) {
+      this.commitSnapshot();
+      this.notify("freehand");
+    }
+    return removed;
+  }
+
+  setCompareOriginal(flag) {
+    const next = Boolean(flag);
+    if (this.state.compareOriginal === next) return;
+    this.state.compareOriginal = next;
+    this.notify("layers");
+  }
+
+  deleteAnnotation(id) {
+    const idx = this.state.annotations.findIndex((item) => item.id === id);
+    if (idx === -1) return false;
+    this.state.annotations.splice(idx, 1);
+    if (this.state.selectedId === id) {
+      this.state.selectedId = null;
+    }
+    this.commitSnapshot();
+    this.notify("annotations");
+    return true;
+  }
+
+  replaceAnnotations(newAnnotations) {
+    const normalized = newAnnotations.map((item) =>
+      normalizeAnnotation(item, this.state.categories)
+    );
+    this.state.annotations = normalized;
+    if (this.state.selectedId && !this.getAnnotationById(this.state.selectedId)) {
+      this.state.selectedId = null;
+    }
+    this.commitSnapshot();
+    this.notify("annotations");
+  }
+
+  toggleLayer(category) {
+    if (!(category in this.state.visibleLayers)) return;
+    const nextVal = !this.state.visibleLayers[category];
+    this.state.visibleLayers[category] = nextVal;
+    this.state.layerVisibility[category] = nextVal;
+    if (this.state.compareOriginal) {
+      this.state.compareOriginal = false;
+    }
+    this._flushActivePageFromState();
+    this.notify("layers");
+  }
+
+  toggleCompareOriginal() {
+    this.state.compareOriginal = !this.state.compareOriginal;
+    this.notify("layers");
+  }
+
+  setZoom(nextZoom) {
+    const clamped = Math.round(clamp(nextZoom, 0.25, 4.0) * 1000) / 1000;
+    if (clamped === this.state.zoom) return;
+    this.state.zoom = clamped;
+    this.notify("zoom");
+  }
+
+  getVisibleAnnotations() {
+    if (this.state.compareOriginal) return [];
+    return this.state.annotations.filter(
+      (ann) => ann.visible !== false && this.state.visibleLayers[ann.category] !== false
+    );
+  }
+
+  getCategoryCounts() {
+    const counts = {
+      correction: 0,
+      supplement: 0,
+      encouragement: 0,
+      inspiration: 0,
+    };
+    for (const ann of this.state.annotations) {
+      if (ann.category in counts) {
+        counts[ann.category] += 1;
+      }
+    }
+    return counts;
+  }
+
+  /** 获取整本所有页的复习项总数（错题 + 紫启发 + 蓝补充），用于顶部复习中心徽标 */
+  getNotebookReviewCount() {
+    let total = 0;
+    for (const page of this.state.pages) {
+      const anns = Array.isArray(page.annotations) ? page.annotations : [];
+      for (const ann of anns) {
+        if (
+          ann.category === "correction" ||
+          ann.category === "inspiration" ||
+          ann.category === "supplement"
+        ) {
+          total += 1;
+        }
+      }
+    }
+    return total;
+  }
+
+  suggestManualPlacement() {
+    const candidates = [
+      { anchor: { x: 0.22, y: 0.22, w: 0.16, h: 0.045 }, box: { x: 0.64, y: 0.16, w: 0.28, h: 0.09 } },
+      { anchor: { x: 0.24, y: 0.42, w: 0.16, h: 0.045 }, box: { x: 0.64, y: 0.36, w: 0.28, h: 0.09 } },
+      { anchor: { x: 0.22, y: 0.62, w: 0.16, h: 0.045 }, box: { x: 0.64, y: 0.56, w: 0.28, h: 0.09 } },
+      { anchor: { x: 0.26, y: 0.78, w: 0.16, h: 0.045 }, box: { x: 0.62, y: 0.74, w: 0.28, h: 0.09 } },
+      { anchor: { x: 0.48, y: 0.3, w: 0.16, h: 0.045 }, box: { x: 0.06, y: 0.24, w: 0.28, h: 0.09 } },
+      { anchor: { x: 0.48, y: 0.58, w: 0.16, h: 0.045 }, box: { x: 0.06, y: 0.52, w: 0.28, h: 0.09 } },
+      { anchor: { x: 0.45, y: 0.82, w: 0.16, h: 0.045 }, box: { x: 0.08, y: 0.78, w: 0.28, h: 0.09 } },
+    ];
+
+    let best = candidates[0];
+    let bestScore = Infinity;
+
+    for (const cand of candidates) {
+      let overlapPenalty = 0;
+      for (const existing of this.state.annotations) {
+        const dx = Math.abs(existing.box.x + existing.box.w / 2 - (cand.box.x + cand.box.w / 2));
+        const dy = Math.abs(existing.box.y + existing.box.h / 2 - (cand.box.y + cand.box.h / 2));
+        if (dx < 0.26 && dy < 0.11) {
+          overlapPenalty += (0.26 - dx) * (0.11 - dy) * 100;
+        }
+      }
+      if (overlapPenalty < bestScore) {
+        bestScore = overlapPenalty;
+        best = cand;
+      }
+    }
+
+    const offset = (this.state.annotations.length % 4) * 0.025;
+    return {
+      anchor: {
+        x: clamp(best.anchor.x + offset * 0.5, 0.05, 0.78),
+        y: clamp(best.anchor.y + offset * 0.5, 0.06, 0.88),
+        w: best.anchor.w,
+        h: best.anchor.h,
+      },
+      box: {
+        x: clamp(best.box.x - offset * 0.4, 0.03, 0.68),
+        y: clamp(best.box.y + offset * 0.6, 0.04, 0.85),
+        w: best.box.w,
+        h: best.box.h,
+      },
+    };
+  }
+}
+
+export const store = new AppStore();

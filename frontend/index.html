@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>墨伴 InkMate V3.0 — 四色手写批注与复习工作台</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== 第 1 行：清爽核心顶栏 ==================== -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="23" height="23" fill="none">
+              <rect x="2" y="2" width="24" height="24" rx="7" fill="#3D5A58" />
+              <path d="M9 19.5L11.5 13L18.5 6.5C19.3 5.8 20.5 5.9 21.1 6.7C21.7 7.5 21.6 8.6 20.8 9.3L13.8 15.8L9 19.5Z" stroke="#FBF8F2" stroke-width="1.7" stroke-linejoin="round" />
+              <path d="M8.5 21.5H19.5" stroke="#E5B97A" stroke-width="1.7" stroke-linecap="round" />
+            </svg>
+          </span>
+          <div class="brand-text">
+            <h1 class="brand-title">墨伴 <span class="brand-en">InkMate</span></h1>
+            <span id="mode-badge" class="mode-badge" title="后端批注服务状态">连接中…</span>
+          </div>
+        </div>
+
+        <div class="topbar-divider"></div>
+
+        <button id="btn-upload" class="btn btn-primary" type="button" title="上传一页或多页手写笔记图片（PNG / JPG / WEBP）">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+            <path d="M10 13.5V4.5M10 4.5L6.5 8M10 4.5L13.5 8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3.5 13.5V15C3.5 16.1 4.4 17 5.5 17H14.5C15.6 17 16.5 16.1 16.5 15V13.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+          <span>上传</span>
+        </button>
+        <select id="select-analyze-mode" class="mode-select" aria-label="选择批注生成模式" title="选择上传分析时的批注生成模式">
+          <option value="auto" selected>自动（按 .env）</option>
+          <option value="gemini">Gemini 极速</option>
+          <option value="gemini_deep">Gemini 深度精批</option>
+          <option value="openai">OpenAI 兼容</option>
+          <option value="mock">离线模拟</option>
+        </select>
+        <button id="btn-mobile-sync" class="btn btn-subtle" type="button" title="局域网扫码，用手机拍照秒传到电脑工作台">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" aria-hidden="true">
+            <rect x="5" y="2.5" width="10" height="15" rx="2" stroke="currentColor" stroke-width="1.6" />
+            <path d="M8.5 14.8H11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span>手机传图</span>
+        </button>
+        <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+      </div>
+
+      <!-- 中央四色图层胶囊开关 -->
+      <div class="topbar-center">
+        <div id="layer-toggles" class="layer-toggles" role="group" aria-label="四色批注图层开关">
+          <button class="layer-pill is-active" type="button" data-category="correction" title="切换红纠错图层显示/隐藏">
+            <span class="layer-dot" style="background:#C81E24;"></span>
+            <span class="layer-name">红纠错</span>
+            <span id="count-correction" class="layer-count">0</span>
+          </button>
+          <button class="layer-pill is-active" type="button" data-category="supplement" title="切换蓝补充图层显示/隐藏">
+            <span class="layer-dot" style="background:#1D4ED8;"></span>
+            <span class="layer-name">蓝补充</span>
+            <span id="count-supplement" class="layer-count">0</span>
+          </button>
+          <button class="layer-pill is-active" type="button" data-category="encouragement" title="切换绿鼓励图层显示/隐藏">
+            <span class="layer-dot" style="background:#15803D;"></span>
+            <span class="layer-name">绿鼓励</span>
+            <span id="count-encouragement" class="layer-count">0</span>
+          </button>
+          <button class="layer-pill is-active" type="button" data-category="inspiration" title="切换紫启发图层显示/隐藏">
+            <span class="layer-dot" style="background:#6D28D9;"></span>
+            <span class="layer-name">紫启发</span>
+            <span id="count-inspiration" class="layer-count">0</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 右侧视图、复习与下拉收纳菜单 -->
+      <div class="topbar-right">
+        <button id="btn-compare-original" class="btn btn-subtle" type="button" title="一键隐藏全部批注以对比原图（可按住 V 键临时对比）">
+          <span>对比</span>
+        </button>
+        <button id="btn-split-compare" class="btn btn-subtle" type="button" disabled title="开启左右卷帘分屏对比（左侧纯原图 / 右侧四色批注）">
+          <span>分屏</span>
+        </button>
+        <button id="btn-cloze-mode" class="btn btn-subtle" type="button" disabled title="挖空遮罩自测模式：遮住考点字迹并隐藏答案，点遮罩揭晓">
+          <span>挖空自测</span>
+        </button>
+        <button id="btn-review-center" class="btn btn-review" type="button" title="打开三合一复习中心（红纠错错题本 / 紫启发 Anki 自测 / 绿鼓励成长墙）">
+          <span>复习中心</span>
+          <span id="review-badge" class="review-badge">0</span>
+        </button>
+
+        <!-- V3.0 「导出 ▾」下拉收纳菜单 -->
+        <div class="dropdown">
+          <button id="btn-export-menu" class="btn btn-export" type="button" aria-haspopup="menu" aria-expanded="false" title="导出高清 PNG、复制透明层、整本 PDF 或 Markdown 讲义">
+            <span>导出 ▾</span>
+          </button>
+          <div id="menu-export" class="dropdown-menu hidden" role="menu">
+            <button id="btn-export-merged" class="dropdown-item" type="button" role="menuitem" disabled>
+              导出合成图 PNG（原图+批注）
+            </button>
+            <button id="btn-export-overlay" class="dropdown-item" type="button" role="menuitem" disabled>
+              导出纯批注层 PNG（透明底）
+            </button>
+            <button id="btn-copy-transparent" class="dropdown-item" type="button" role="menuitem" disabled>
+              复制透明批注层到剪贴板
+            </button>
+            <div class="dropdown-sep"></div>
+            <button id="btn-export-pdf" class="dropdown-item" type="button" role="menuitem" disabled>
+              导出整本高清 PDF
+            </button>
+            <button id="btn-export-markdown" class="dropdown-item" type="button" role="menuitem" disabled>
+              导出整本 Markdown 讲义
+            </button>
+          </div>
+        </div>
+
+        <!-- V3.0 「工程 ▾」下拉收纳菜单（含本地磁盘备份保险箱） -->
+        <div class="dropdown">
+          <button id="btn-project-menu" class="btn btn-subtle" type="button" aria-haspopup="menu" aria-expanded="false" title="保存/导入工程包，或存取本机磁盘备份保险箱">
+            <span>工程 ▾</span>
+          </button>
+          <div id="menu-project" class="dropdown-menu hidden" role="menu">
+            <button id="btn-export-project" class="dropdown-item" type="button" role="menuitem" disabled>
+              保存工程文件 (.inkmate.json)
+            </button>
+            <button id="btn-import-project" class="dropdown-item" type="button" role="menuitem">
+              导入工程文件 (.inkmate.json)
+            </button>
+            <div class="dropdown-sep"></div>
+            <button id="btn-backup-save" class="dropdown-item" type="button" role="menuitem" disabled>
+              存到本地保险箱
+            </button>
+            <button id="btn-backup-open" class="dropdown-item" type="button" role="menuitem">
+              从本地保险箱恢复…
+            </button>
+          </div>
+          <input id="input-import-project" type="file" accept=".inkmate.json,.json,application/json" hidden />
+        </div>
+
+        <button id="btn-focus-mode" class="btn btn-subtle" type="button" title="进入全屏专注模式（快捷键 F）">
+          <span>专注</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- ==================== 第 2 行：精致编辑 / 分析 / 画笔工具条 ==================== -->
+    <div class="subbar" role="region" aria-label="编辑与批注偏好工具条">
+      <div class="btn-group" role="group" aria-label="撤销与重做">
+        <button id="btn-undo" class="btn btn-icon-xs" type="button" disabled title="撤销（Ctrl+Z）">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M7.5 6L4 9.5L7.5 13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M4.5 9.5H12.5C14.7 9.5 16.5 11.1 16.5 13.2C16.5 15 15 16.2 13 16.2H10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+        </button>
+        <button id="btn-redo" class="btn btn-icon-xs" type="button" disabled title="重做（Ctrl+Y）">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M12.5 6L16 9.5L12.5 13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M15.5 9.5H7.5C5.3 9.5 3.5 11.1 3.5 13.2C3.5 15 5 16.2 7 16.2H9.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+
+      <button id="btn-region-mode" class="btn btn-subtle subbar-btn" type="button" disabled title="在笔记图上拖动拉框，针对局部难点生成 2~3 条深度精批">
+        <span>框选精批</span>
+      </button>
+      <button id="btn-add-annotation" class="btn btn-subtle subbar-btn" type="button" disabled title="在画布空白处手动添加一条新批注">
+        <span>新增</span>
+      </button>
+      <button id="btn-relayout" class="btn btn-subtle subbar-btn" type="button" disabled title="自动避开笔记字迹重新排布全部批注">
+        <span>重排</span>
+      </button>
+
+      <div class="subbar-divider"></div>
+
+      <select id="select-subject" class="subbar-select" aria-label="选择学科预设" title="选择当前笔记所属学科预设">
+        <option value="general" selected>自动学科</option>
+        <option value="english">英语作文/阅读</option>
+        <option value="math">高数/线代/概率</option>
+        <option value="cs">计算机/代码</option>
+        <option value="humanities">思政/文科背诵</option>
+      </select>
+
+      <select id="select-style" class="subbar-select" aria-label="选择批注风格" title="选择批注语气与评阅风格">
+        <option value="gentle" selected>温柔伴学</option>
+        <option value="strict">严厉挑刺</option>
+        <option value="exam">考点提分</option>
+      </select>
+
+      <div class="subbar-hint-group">
+        <input
+          id="input-custom-hint"
+          class="subbar-input"
+          type="text"
+          maxlength="120"
+          placeholder="补充要求，如：重点查语法与高级词"
+          aria-label="自定义补充要求"
+        />
+      </div>
+
+      <button id="btn-reanalyze" class="btn btn-subtle subbar-btn" type="button" disabled title="使用当前学科、风格与补充要求重新分析当前笔记页">
+        <span>重析</span>
+      </button>
+
+      <div class="subbar-divider"></div>
+
+      <!-- 自由手绘笔 / 荧光笔 / 橡皮擦 -->
+      <div class="subbar-group draw-toolbar" role="group" aria-label="自由手绘笔迹工具">
+        <div class="tool-segmented">
+          <button id="btn-tool-select" class="tool-seg-btn is-active" type="button" data-tool="select" title="选择与编辑批注（默认）">选择</button>
+          <button id="btn-tool-pen" class="tool-seg-btn" type="button" data-tool="pen" disabled title="自由钢笔（带可变宽笔锋，归入所选颜色图层）">钢笔</button>
+          <button id="btn-tool-highlighter" class="tool-seg-btn" type="button" data-tool="highlighter" disabled title="半透明荧光笔（不遮挡字迹）">荧光</button>
+          <button id="btn-tool-eraser" class="tool-seg-btn" type="button" data-tool="eraser" disabled title="橡皮擦（点击或划过擦除自由笔迹）">橡皮</button>
+        </div>
+        <select id="select-draw-category" class="subbar-select subbar-color-select" aria-label="选择自由手绘笔颜色图层" title="自由手绘笔归属的四色图层">
+          <option value="correction" selected>红笔</option>
+          <option value="supplement">蓝笔</option>
+          <option value="encouragement">绿笔</option>
+          <option value="inspiration">紫笔</option>
+        </select>
+      </div>
+
+      <button id="btn-rotate-page" class="btn btn-subtle subbar-btn" type="button" disabled title="将当前页原图顺时针无损旋转 90° 并重新分析">
+        <span>90°</span>
+      </button>
+      <button id="btn-crop-page" class="btn btn-subtle subbar-btn" type="button" disabled title="在画布上拖拉裁剪框，裁去桌边杂物并重新分析">
+        <span>裁边</span>
+      </button>
+
+      <select id="select-font-preset" class="subbar-select" aria-label="选择批注字体" title="切换批注本地手写/印刷字体（导出同步生效）">
+        <option value="kaiti" selected>学霸楷体</option>
+        <option value="fangsong">仿宋手写</option>
+        <option value="sans">清晰印刷体</option>
+      </select>
+
+      <button id="btn-toggle-arrows" class="btn btn-subtle subbar-btn" type="button" title="显示或隐藏批注与字迹之间的引导箭头（默认关闭，纸面更纯净）">
+        <span>引导线</span>
+      </button>
+    </div>
+
+    <!-- ==================== 主工作台 ==================== -->
+    <main class="workspace">
+      <!-- 左侧紧凑可折叠多页笔记栏 -->
+      <aside id="pages-sidebar" class="pages-sidebar" aria-label="多页笔记列表">
+        <div class="pages-sidebar-head">
+          <span class="pages-sidebar-title">笔记页</span>
+          <button id="btn-toggle-pages" class="btn btn-icon-sm" type="button" title="折叠或展开笔记页栏" aria-label="折叠或展开笔记页栏">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+        <div class="pages-sidebar-actions">
+          <button id="btn-add-pages" class="btn btn-primary pages-add-btn" type="button" title="追加一页或多页笔记图片到当前笔记本">
+            + 添页
+          </button>
+          <input id="input-add-pages" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+        </div>
+        <div id="pages-list" class="pages-list">
+          <div class="pages-empty">暂无页面</div>
+        </div>
+        <div class="pages-sidebar-foot">
+          <button id="btn-clear-notebook" class="btn btn-danger pages-clear-btn" type="button" disabled title="清空当前全部笔记页并重置本地缓存">
+            清空笔记
+          </button>
+        </div>
+      </aside>
+
+      <!-- 中央暖纸书桌画布区 -->
+      <section id="canvas-viewport" class="canvas-viewport" aria-label="笔记画布区">
+        <!-- 拖拽上传高亮浮层 -->
+        <div id="drag-overlay" class="drag-overlay hidden" aria-hidden="true">
+          <div class="drag-overlay-card">
+            <svg viewBox="0 0 40 40" width="42" height="42" fill="none">
+              <rect x="4" y="6" width="32" height="28" rx="6" stroke="#3D5A58" stroke-width="2.2" stroke-dasharray="4 3" />
+              <path d="M20 26V14M20 14L15 19M20 14L25 19" stroke="#3D5A58" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <p>松开鼠标，立即将笔记铺上书桌</p>
+          </div>
+        </div>
+
+        <!-- 空态拖拽上传区 -->
+        <div id="empty-dropzone" class="empty-dropzone" role="button" tabindex="0" aria-label="点击或拖拽上传笔记照片">
+          <div class="dropzone-paper">
+            <div class="dropzone-illustration" aria-hidden="true">
+              <svg viewBox="0 0 88 88" width="76" height="76" fill="none">
+                <rect x="14" y="10" width="56" height="68" rx="8" fill="#FBF8F2" stroke="#D5C8B4" stroke-width="2" />
+                <path d="M26 28H56M26 39H52M26 50H46" stroke="#B7A995" stroke-width="2.4" stroke-linecap="round" />
+                <ellipse cx="42" cy="39" rx="13" ry="6" stroke="#C81E24" stroke-width="2" stroke-dasharray="1.5 0.5" transform="rotate(-3 42 39)" />
+                <path d="M54 43C61 44 65 48 67 54" stroke="#1D4ED8" stroke-width="2" stroke-linecap="round" />
+                <path d="M25 60L30 65L39 55" stroke="#15803D" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                <circle cx="66" cy="22" r="10" fill="#3D5A58" />
+                <path d="M66 26V18M66 18L62.5 21.5M66 18L69.5 21.5" stroke="#FBF8F2" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <h2 class="dropzone-title">拖入一页手写笔记，开始四色伴学批注</h2>
+            <p class="dropzone-desc">支持 PNG / JPG / WEBP 图片；滚轮以光标为中心缩放，左键拖动画布看局部，独立分层无损导出</p>
+            <div class="dropzone-tags">
+              <span class="mini-tag" style="--tag-color:#C81E24;">红纠错</span>
+              <span class="mini-tag" style="--tag-color:#1D4ED8;">蓝补充</span>
+              <span class="mini-tag" style="--tag-color:#15803D;">绿鼓励</span>
+              <span class="mini-tag" style="--tag-color:#6D28D9;">紫启发</span>
+            </div>
+            <button id="btn-dropzone-upload" class="btn btn-primary btn-lg" type="button">选择笔记照片</button>
+          </div>
+        </div>
+
+        <!-- 笔记画布舞台（上传后显示） -->
+        <div id="stage-scroll" class="stage-scroll hidden">
+          <div id="stage-wrapper" class="stage-wrapper">
+            <div id="stage-canvas" class="stage-canvas">
+              <img id="note-image" class="note-image" alt="手写笔记原图" draggable="false" />
+              <svg id="annotation-svg" class="annotation-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="四色独立手写批注图层">
+                <g data-layer="correction"></g>
+                <g data-layer="supplement"></g>
+                <g data-layer="encouragement"></g>
+                <g data-layer="inspiration"></g>
+              </svg>
+              <!-- 左右卷帘分屏原图对比拉杆 -->
+              <div id="split-compare-bar" class="split-compare-bar hidden" aria-label="卷帘分屏对比拉杆">
+                <div id="split-compare-handle" class="split-compare-handle" title="左右拖动对比纯原图与四色批注">⇆</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 双击画布文字的内联编辑浮层 -->
+        <div id="inline-editor-overlay" class="inline-editor-overlay hidden">
+          <textarea id="inline-editor-textarea" class="inline-editor-textarea" rows="3" placeholder="输入批注内容…"></textarea>
+          <div class="inline-editor-hint">Ctrl+Enter 保存 · Esc 取消</div>
+        </div>
+
+        <!-- 对比原图状态条 -->
+        <div id="compare-banner" class="compare-banner hidden">
+          当前正在对比原图（已临时隐藏全部批注图层）
+        </div>
+
+        <!-- V3.0 挖空自测悬浮状态条 -->
+        <div id="cloze-banner" class="cloze-banner hidden" role="region" aria-label="挖空自测控制条">
+          <span id="cloze-progress-text" class="cloze-progress-text">挖空自测 · 已揭晓 0 / 0 处</span>
+          <div class="cloze-banner-actions">
+            <button id="btn-cloze-hide-all" class="btn btn-cloze-sm" type="button">全部盖上</button>
+            <button id="btn-cloze-reveal-all" class="btn btn-cloze-sm" type="button">全部揭晓</button>
+            <button id="btn-cloze-exit" class="btn btn-cloze-sm is-exit" type="button">退出</button>
+          </div>
+        </div>
+
+        <!-- 三阶段实时分析进度胶囊（含已耗时与一键取消） -->
+        <div id="loading-overlay" class="loading-overlay hidden" role="status" aria-live="polite">
+          <div class="loading-card">
+            <div class="loading-top-row">
+              <div class="loading-title-wrap">
+                <span class="spinner" aria-hidden="true"></span>
+                <span id="loading-text" class="loading-title">正在分析笔记版面并生成四色批注…</span>
+              </div>
+              <span id="loading-elapsed" class="loading-elapsed">已用 0s</span>
+              <button id="btn-cancel-analyze" class="btn btn-cancel-sm" type="button" title="中止本次批注分析请求">
+                取消分析
+              </button>
+            </div>
+            <div id="loading-steps" class="loading-steps" aria-label="分析阶段进度">
+              <span class="step-pill is-active" data-step="1">① 纸面去噪与留白</span>
+              <span class="step-arrow" aria-hidden="true">→</span>
+              <span class="step-pill" data-step="2">② AI 阅读手写笔记</span>
+              <span class="step-arrow" aria-hidden="true">→</span>
+              <span class="step-pill" data-step="3">③ 避让排版与绘笔迹</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 全屏专注模式右上角悬浮退出按钮 -->
+        <button id="btn-exit-focus" class="btn btn-exit-focus hidden" type="button" title="退出全屏专注模式（快捷键 F 或 Esc）">
+          退出专注 (F)
+        </button>
+
+        <!-- 左下角悬浮缩放控制条 + AI Token 透明统计胶囊 -->
+        <div id="zoom-controls" class="zoom-controls hidden" role="group" aria-label="画布缩放控制">
+          <button id="btn-zoom-out" class="btn btn-icon-sm" type="button" title="缩小画布（-）">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M3.5 8H12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+          <span id="zoom-label" class="zoom-label">100%</span>
+          <button id="btn-zoom-in" class="btn btn-icon-sm" type="button" title="放大画布（+）">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M8 3.5V12.5M3.5 8H12.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button id="btn-zoom-fit" class="btn btn-fit" type="button" title="自适应当前窗口大小">适应屏幕</button>
+          <span class="zoom-divider" aria-hidden="true"></span>
+          <button id="usage-pill" class="usage-pill" type="button" title="查看本次会话 AI 调用次数、耗时与 Token 透明统计">
+            AI 0次
+          </button>
+        </div>
+      </section>
+
+      <!-- 右侧精简批注编辑面板 -->
+      <aside id="inspector-panel" class="inspector-panel" aria-label="批注属性面板">
+        <div class="inspector-header">
+          <div class="inspector-title-row">
+            <h2 class="inspector-title">批注面板</h2>
+            <span id="total-count-badge" class="count-pill">0 条</span>
+          </div>
+          <p id="note-meta-info" class="note-meta-info">尚未加载笔记图片</p>
+        </div>
+
+        <!-- 选中批注后的精简编辑器 -->
+        <section id="editor-section" class="editor-section hidden" aria-label="编辑当前选中批注">
+          <div class="editor-section-head">
+            <span id="selected-badge" class="selected-badge">编辑批注</span>
+            <div class="editor-head-actions">
+              <button id="btn-speak-annotation" class="btn-link" type="button" title="离线语音朗读此条批注（再次点击停止）">朗读</button>
+              <button id="btn-deselect" class="btn-link" type="button">完成</button>
+            </div>
+          </div>
+
+          <!-- 批注文字与四色快捷批注贴纸 -->
+          <div class="form-field">
+            <label for="prop-text" class="form-label">批注内容</label>
+            <textarea id="prop-text" class="form-textarea" rows="3" placeholder="写下你的批注内容…"></textarea>
+            <div id="quick-sticker-bar" class="quick-sticker-bar" role="group" aria-label="四色快捷批注贴纸">
+              <button class="sticker-chip" type="button" data-category="correction" data-text="⚠️ 易错陷阱：">⚠️ 易错陷阱</button>
+              <button class="sticker-chip" type="button" data-category="supplement" data-text="📌 核心考点：">📌 核心考点</button>
+              <button class="sticker-chip" type="button" data-category="encouragement" data-text="✨ 思路漂亮！">✨ 思路漂亮</button>
+              <button class="sticker-chip" type="button" data-category="inspiration" data-text="💡 举一反三：">💡 举一反三</button>
+            </div>
+          </div>
+
+          <!-- V3.0 三态掌握度打卡 -->
+          <div class="form-field">
+            <span class="form-label">掌握度打卡</span>
+            <div id="prop-mastery-group" class="mastery-grid" role="radiogroup" aria-label="标记该条批注掌握度">
+              <button class="mastery-option is-new" type="button" data-mastery="new">未掌握</button>
+              <button class="mastery-option is-fuzzy" type="button" data-mastery="fuzzy">模糊</button>
+              <button class="mastery-option is-mastered" type="button" data-mastery="mastered">已掌握 ✓</button>
+            </div>
+          </div>
+
+          <!-- V3.0 考点标签编辑 -->
+          <div class="form-field">
+            <label for="prop-tags" class="form-label">考点标签（逗号或空格分隔，最多 3 个）</label>
+            <input id="prop-tags" class="form-input" type="text" placeholder="如：同义替换, 时态, 议论文" />
+          </div>
+
+          <!-- 四色类别切换 -->
+          <div class="form-field">
+            <span class="form-label">四色类别</span>
+            <div id="prop-category-group" class="category-grid" role="radiogroup" aria-label="选择批注四色类别">
+              <button class="cat-option" type="button" data-category="correction">
+                <span class="cat-dot" style="background:#C81E24;"></span>红纠错
+              </button>
+              <button class="cat-option" type="button" data-category="supplement">
+                <span class="cat-dot" style="background:#1D4ED8;"></span>蓝补充
+              </button>
+              <button class="cat-option" type="button" data-category="encouragement">
+                <span class="cat-dot" style="background:#15803D;"></span>绿鼓励
+              </button>
+              <button class="cat-option" type="button" data-category="inspiration">
+                <span class="cat-dot" style="background:#6D28D9;"></span>紫启发
+              </button>
+            </div>
+          </div>
+
+          <!-- 标记笔迹样式 -->
+          <div class="form-field">
+            <label for="prop-mark-type" class="form-label">标记笔迹样式</label>
+            <select id="prop-mark-type" class="form-select">
+              <option value="circle">手绘圈选（circle）</option>
+              <option value="underline">下划线（underline）</option>
+              <option value="wavy">波浪线（wavy）</option>
+              <option value="check">对勾（check）</option>
+              <option value="bracket">侧边括号（bracket）</option>
+            </select>
+          </div>
+
+          <!-- 字号与倾角调节 -->
+          <div class="form-field">
+            <div class="form-label-row">
+              <label for="prop-font-size" class="form-label">手写字号</label>
+              <span id="prop-font-size-val" class="range-val">22 px</span>
+            </div>
+            <input id="prop-font-size" class="form-range" type="range" min="14" max="36" step="1" value="22" />
+          </div>
+
+          <div class="form-field">
+            <div class="form-label-row">
+              <label for="prop-rotation" class="form-label">手写倾角</label>
+              <span id="prop-rotation-val" class="range-val">0°</span>
+            </div>
+            <input id="prop-rotation" class="form-range" type="range" min="-6" max="6" step="0.2" value="0" />
+          </div>
+
+          <!-- 单条显隐与删除 -->
+          <div class="editor-actions">
+            <button id="btn-toggle-item-visible" class="btn btn-subtle flex-1" type="button">隐藏此条</button>
+            <button id="btn-delete-annotation" class="btn btn-danger" type="button">删除</button>
+          </div>
+
+          <!-- 针对此条批注追问 AI 折叠区 -->
+          <details id="followup-section" class="followup-section" open>
+            <summary class="followup-summary">
+              <span>针对此条追问 AI</span>
+              <span id="followup-count" class="followup-count">0</span>
+            </summary>
+            <div class="followup-body">
+              <div id="followup-chips" class="followup-chips" role="group" aria-label="快捷追问">
+                <button class="followup-chip" type="button" data-question="请结合原批注把背后的原理和易错原因讲透。">讲透原因</button>
+                <button class="followup-chip" type="button" data-question="请针对这个知识点出 1 道简短变式巩固题，并附简要答案。">出 1 道变式题</button>
+                <button class="followup-chip" type="button" data-question="请给我更规范或更高级的替代写法/表达示例。">给更优表达</button>
+              </div>
+              <div id="followup-thread" class="followup-thread">
+                <div class="followup-empty">点击上方快捷问题，或直接输入你的疑问继续追问。</div>
+              </div>
+              <div class="followup-input-row">
+                <input
+                  id="input-followup"
+                  class="followup-input"
+                  type="text"
+                  maxlength="240"
+                  placeholder="继续追问这条批注…"
+                />
+                <button id="btn-send-followup" class="btn btn-primary followup-send-btn" type="button">发送</button>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- 批注清单、跨页全局搜索与考点标签筛选 -->
+        <section class="list-section" aria-label="全部批注列表">
+          <div class="global-search-bar">
+            <input
+              id="input-global-search"
+              class="global-search-input"
+              type="text"
+              placeholder="跨页搜索批注、标签或追问…"
+              aria-label="跨页全局搜索批注"
+            />
+            <button id="btn-clear-search" class="btn-search-clear hidden" type="button" title="清空搜索">✕</button>
+          </div>
+          <!-- V3.0 跨页考点标签筛选条 -->
+          <div id="tag-filter-bar" class="tag-filter-bar hidden" role="group" aria-label="按考点标签跨页筛选"></div>
+
+          <div class="list-section-head">
+            <span id="list-section-title" class="list-section-title">全部批注</span>
+            <span class="list-tip">右键快捷 · 拖拽/拉伸 · 双击改字</span>
+          </div>
+          <div id="annotation-list" class="annotation-list">
+            <div class="list-empty">上传笔记图后，四色批注将在此列出。</div>
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- V3.0 画布右键快捷浮层菜单 -->
+  <div id="context-menu" class="context-menu hidden" role="menu" aria-label="批注右键快捷菜单">
+    <button class="ctx-item" type="button" data-action="edit" role="menuitem">编辑文字</button>
+    <button class="ctx-item" type="button" data-action="followup" role="menuitem">追问 AI</button>
+    <button class="ctx-item" type="button" data-action="speak" role="menuitem">朗读此条</button>
+    <button id="ctx-item-mastery" class="ctx-item" type="button" data-action="mastered" role="menuitem">标记已掌握 ✓</button>
+    <button class="ctx-item" type="button" data-action="copy" role="menuitem">复制批注文字</button>
+    <div class="ctx-sep"></div>
+    <div class="ctx-colors-row" role="group" aria-label="快速切换四色">
+      <span class="ctx-colors-label">换色</span>
+      <button class="ctx-color-dot" type="button" data-color-cat="correction" style="background:#C81E24;" title="红纠错"></button>
+      <button class="ctx-color-dot" type="button" data-color-cat="supplement" style="background:#1D4ED8;" title="蓝补充"></button>
+      <button class="ctx-color-dot" type="button" data-color-cat="encouragement" style="background:#15803D;" title="绿鼓励"></button>
+      <button class="ctx-color-dot" type="button" data-color-cat="inspiration" style="background:#6D28D9;" title="紫启发"></button>
+    </div>
+    <div class="ctx-sep"></div>
+    <button id="ctx-item-visible" class="ctx-item" type="button" data-action="toggle-visible" role="menuitem">隐藏此条</button>
+    <button class="ctx-item is-danger" type="button" data-action="delete" role="menuitem">删除此条</button>
+  </div>
+
+  <!-- 手机局域网扫码秒传照片弹窗 -->
+  <div id="mobile-sync-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mobile-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="mobile-modal-title" class="modal-title">手机扫码拍照秒传</h3>
+        <button id="btn-close-mobile-modal" class="btn btn-icon-sm" type="button" aria-label="关闭弹窗">✕</button>
+      </div>
+      <p class="modal-desc">请确保手机与电脑连接在同一个 Wi-Fi 下，使用手机相机或微信扫一扫下方二维码，拍下笔记后将自动铺上工作台并生成四色批注。</p>
+      <div id="mobile-qr-box" class="mobile-qr-box">
+        <span class="spinner" aria-hidden="true"></span>
+      </div>
+      <div id="mobile-upload-url" class="mobile-upload-url">正在获取局域网地址…</div>
+      <div class="modal-footer">
+        <span id="mobile-sync-status" class="mobile-sync-status">等待手机扫码拍照…</span>
+        <button id="btn-refresh-mobile-qr" class="btn btn-subtle" type="button">刷新二维码</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- V3.0 本机磁盘备份保险箱弹窗 -->
+  <div id="backup-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="backup-modal-title">
+    <div class="modal-card backup-modal-card">
+      <div class="modal-head">
+        <h3 id="backup-modal-title" class="modal-title">本地磁盘备份保险箱</h3>
+        <button id="btn-close-backup-modal" class="btn btn-icon-sm" type="button" aria-label="关闭保险箱弹窗">✕</button>
+      </div>
+      <p class="modal-desc">备份保存在本机项目目录 <code>.inkmate_backups/</code> 中，清理浏览器缓存也不会丢失，最多保留最近 20 份历史快照。</p>
+      <div id="backup-list" class="backup-list">
+        <div class="review-empty">正在读取本地磁盘备份清单…</div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-backup-refresh" class="btn btn-subtle" type="button">刷新列表</button>
+        <button id="btn-backup-save-now" class="btn btn-primary" type="button">立即备份当前笔记</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 三合一复习中心宽屏弹窗 -->
+  <div id="review-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="review-modal-title">
+    <div class="review-modal-card">
+      <div class="review-modal-head">
+        <div class="review-title-wrap">
+          <h3 id="review-modal-title" class="modal-title">墨伴复习中心</h3>
+          <div class="review-tabs" role="tablist" aria-label="复习中心模式切换">
+            <button id="tab-btn-mistakes" class="review-tab-btn is-active" type="button" role="tab">红纠错错题本</button>
+            <button id="tab-btn-flashcards" class="review-tab-btn" type="button" role="tab">考前自测 &amp; Anki</button>
+            <button id="tab-btn-growth" class="review-tab-btn" type="button" role="tab">绿鼓励成长墙</button>
+          </div>
+          <label class="unmastered-toggle" title="仅筛选未掌握与模糊的薄弱项，跳过已掌握批注">
+            <input id="chk-only-unmastered" type="checkbox" />
+            <span>仅看未掌握</span>
+          </label>
+        </div>
+        <button id="btn-close-review-modal" class="btn btn-icon-sm" type="button" aria-label="关闭复习中心">✕</button>
+      </div>
+
+      <!-- Tab 1: 红纠错错题本 -->
+      <section id="tab-panel-mistakes" class="review-tab-panel" role="tabpanel">
+        <div class="review-panel-bar">
+          <span id="mistakes-summary" class="review-summary-text">共汇集 0 条红纠错错题</span>
+          <div class="btn-group">
+            <button id="btn-export-mistakes-md" class="btn btn-subtle" type="button">导出错题本 MD</button>
+            <button id="btn-print-mistakes" class="btn btn-primary" type="button">打印错题本 PDF</button>
+          </div>
+        </div>
+        <div id="mistakes-list" class="mistakes-list"></div>
+      </section>
+
+      <!-- Tab 2: 紫启发自测 & Anki 闪卡 -->
+      <section id="tab-panel-flashcards" class="review-tab-panel hidden" role="tabpanel">
+        <div class="review-panel-bar">
+          <span class="review-summary-text">基于全部页面的紫启发与蓝补充自动生成互动复习卡</span>
+          <button id="btn-export-anki" class="btn btn-primary" type="button">导出 Anki 闪卡 (.txt)</button>
+        </div>
+        <div class="flashcard-stage">
+          <div id="flashcard-front" class="flashcard-face"></div>
+          <div id="flashcard-back" class="flashcard-face is-back hidden"></div>
+        </div>
+        <div class="flashcard-controls">
+          <button id="btn-prev-card" class="btn btn-subtle" type="button">上一张</button>
+          <button id="btn-flip-card" class="btn btn-primary" type="button">翻转看解析</button>
+          <button id="btn-speak-card" class="btn btn-subtle" type="button" title="离线语音朗读当前自测卡片">朗读卡片</button>
+          <span id="flashcard-counter" class="flashcard-counter">0 / 0</span>
+          <button id="btn-next-card" class="btn btn-subtle" type="button">下一张</button>
+        </div>
+      </section>
+
+      <!-- Tab 3: 绿鼓励成长墙 -->
+      <section id="tab-panel-growth" class="review-tab-panel hidden" role="tabpanel">
+        <div id="growth-mastery-progress" class="growth-mastery-progress"></div>
+        <div id="growth-stats-grid" class="growth-stats-grid"></div>
+        <div class="growth-section-title">四色批注分布</div>
+        <div id="growth-distribution" class="growth-distribution"></div>
+        <div class="growth-section-title">绿鼓励正向语录墙</div>
+        <div id="encouragement-wall" class="encouragement-wall"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 轻提示容器 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

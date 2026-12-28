@@ -1,0 +1,401 @@
+/**
+ * 墨伴 InkMate V2.0 高清离屏单页 PNG / 透明层剪贴板复制 / 整本多页 PDF 导出模块
+ *
+ * 复用 renderer.js 的真钢笔可变宽笔锋多边形、荧光笔平滑曲线、英文整词不腰斩与防单字孤行排版算法，
+ * 支持：
+ * 1. 单页合成图 PNG -> 墨伴_批注合成.png
+ * 2. 单页透明纯批注层 PNG -> 墨伴_纯批注层.png
+ * 3. 一键复制透明层 PNG 到系统剪贴板
+ * 4. 脱离 DOM 离屏合成任意笔记页（renderPageToDataUrl）并调用 POST /api/export/pdf 导出 墨伴_整本批注.pdf
+ */
+
+import { getFontFamilyByPreset } from "./state.js";
+import {
+  TEXT_SOFT_HALO_COLOR,
+  drawCalligraphyStroke,
+  drawSmoothPointsOnCanvas,
+  getRenderScale,
+  getStrokeWidthPx,
+  layoutWrappedText,
+  normalizedToPixelPoints,
+} from "./renderer.js";
+
+/** 离线加载任意 URL / DataURL 为 HTMLImageElement */
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    if (!src) {
+      reject(new Error("缺少页面原图地址"));
+      return;
+    }
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("无法加载页面原图，请确认图片完整"));
+    img.src = src;
+  });
+}
+
+/**
+ * 在离屏 Canvas 2D 上下文中绘制指定页（或当前 state）的全部可见自由手绘笔迹与四色批注
+ */
+function drawPageAnnotationsOnCanvas(
+  ctx,
+  pageLike,
+  width,
+  height,
+  { fontPreset = "kaiti", transparentBg = false, compareOriginal = false, showArrows = false } = {}
+) {
+  if (compareOriginal) {
+    return 0;
+  }
+
+  const scale = getRenderScale(width, height);
+  const fontFamily = getFontFamilyByPreset(fontPreset);
+  const layerVis = pageLike.visibleLayers || pageLike.layerVisibility || {};
+  const annotations = Array.isArray(pageLike.annotations) ? pageLike.annotations : [];
+  const freehandList = Array.isArray(pageLike.freehandStrokes) ? pageLike.freehandStrokes : [];
+
+  let drawnCount = 0;
+
+  // 1. 先绘制可见图层的自由手绘笔迹（荧光笔 / 真钢笔）
+  for (const fh of freehandList) {
+    if (layerVis[fh.category] === false) continue;
+    if (!Array.isArray(fh.points) || fh.points.length < 2) continue;
+
+    if (fh.tool === "highlighter") {
+      ctx.save();
+      if (!transparentBg) {
+        ctx.globalCompositeOperation = "multiply";
+      }
+      ctx.strokeStyle = fh.color;
+      ctx.lineWidth = Math.max(10, (fh.width || 15) * scale);
+      ctx.globalAlpha = fh.opacity ?? 0.34;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      drawSmoothPointsOnCanvas(ctx, fh.points, width, height);
+      ctx.restore();
+    } else {
+      const pixelPts = normalizedToPixelPoints(fh.points, width, height);
+      drawCalligraphyStroke(
+        ctx,
+        pixelPts,
+        getStrokeWidthPx(fh, scale),
+        fh.color,
+        fh.opacity ?? 0.94
+      );
+    }
+    drawnCount += 1;
+  }
+
+  // 2. 再绘制可见的四色结构化批注
+  const visibleItems = annotations.filter(
+    (ann) => ann.visible !== false && layerVis[ann.category] !== false
+  );
+
+  for (const ann of visibleItems) {
+    if (Array.isArray(ann.strokes)) {
+      for (const stroke of ann.strokes) {
+        if (!Array.isArray(stroke.points) || stroke.points.length < 2) continue;
+        // 遵循 showArrows 开关：默认关闭时不绘制引导箭头（arrow / arrow_head）
+        if (!showArrows && String(stroke.kind || "").startsWith("arrow")) {
+          continue;
+        }
+        const basePxWidth = getStrokeWidthPx(stroke, scale);
+        const opacity = stroke.opacity ?? 0.92;
+
+        if (stroke.taper !== false) {
+          const pixelPts = normalizedToPixelPoints(stroke.points, width, height);
+          drawCalligraphyStroke(ctx, pixelPts, basePxWidth, ann.color, opacity);
+        } else {
+          ctx.save();
+          ctx.strokeStyle = ann.color;
+          ctx.lineWidth = basePxWidth;
+          ctx.globalAlpha = opacity;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          drawSmoothPointsOnCanvas(ctx, stroke.points, width, height);
+          ctx.restore();
+        }
+      }
+    }
+
+    // 彻底无大底框：以深墨水实心手写字 + 极克制暖白纸面柔光直接写在纸上
+    const layout = layoutWrappedText(ann, width, height, fontFamily);
+    ctx.save();
+    ctx.translate(layout.cx, layout.cy);
+    ctx.rotate(((ann.rotation || 0) * Math.PI) / 180);
+    ctx.translate(-layout.cx, -layout.cy);
+
+    ctx.font = `600 ${layout.fontSize}px ${layout.fontFamily}`;
+    ctx.textBaseline = "alphabetic";
+    ctx.textAlign = "left";
+    ctx.fillStyle = ann.color;
+    ctx.shadowColor = TEXT_SOFT_HALO_COLOR;
+    ctx.shadowBlur = Math.max(2, 3 * scale);
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 0;
+
+    const textX = layout.boxX + layout.padX;
+    const baseTextY = layout.boxY + layout.padY + layout.fontSize * 0.86;
+
+    layout.lines.forEach((line, index) => {
+      const y = baseTextY + index * layout.lineHeight;
+      ctx.fillText(line, textX, y);
+    });
+
+    ctx.restore();
+    drawnCount += 1;
+  }
+
+  return drawnCount;
+}
+
+/** 将 Canvas 转为 PNG Blob */
+function canvasToPngBlob(canvas) {
+  return new Promise((resolve, reject) => {
+    if (typeof canvas.toBlob === "function") {
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) {
+            reject(new Error("生成 PNG 数据失败"));
+            return;
+          }
+          resolve(blob);
+        },
+        "image/png",
+        1.0
+      );
+      return;
+    }
+    try {
+      const dataUrl = canvas.toDataURL("image/png");
+      const binary = atob(dataUrl.split(",")[1]);
+      const arr = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        arr[i] = binary.charCodeAt(i);
+      }
+      resolve(new Blob([arr], { type: "image/png" }));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+/** 触发任意 Blob 下载 */
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+/** 创建仅含当前可见批注的透明离屏 Canvas */
+function buildOverlayCanvas(state, imgElement) {
+  const width = imgElement?.naturalWidth || state.image.width;
+  const height = imgElement?.naturalHeight || state.image.height;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, width, height);
+  const drawnCount = drawPageAnnotationsOnCanvas(ctx, state, width, height, {
+    fontPreset: state.fontPreset,
+    transparentBg: true,
+    compareOriginal: state.compareOriginal,
+    showArrows: Boolean(state.showArrows),
+  });
+
+  return { canvas, width, height, drawnCount };
+}
+
+/**
+ * 通用离屏单页合成函数：脱离 DOM 将任意笔记页的原图 + 四色批注 + 自由笔迹高清合成为 DataURL
+ */
+export async function renderPageToDataUrl(
+  page,
+  {
+    includeBase = true,
+    mimeType = "image/jpeg",
+    quality = 0.9,
+    fontPreset = "kaiti",
+    maxSide = 2200,
+    showArrows = false,
+  } = {}
+) {
+  if (!page) {
+    throw new Error("无效的页面对象");
+  }
+
+  const imgSrc = page.imageUrl || page.imageDataUrl;
+  const img = await loadImageElement(imgSrc);
+  const natW = img.naturalWidth || page.imageWidth || 1200;
+  const natH = img.naturalHeight || page.imageHeight || 1600;
+
+  // 为整本 PDF 合成兼顾清晰度与网络体积，超大图等比限幅至 maxSide（默认 2200px）
+  const longEdge = Math.max(natW, natH);
+  const ratio = maxSide && longEdge > maxSide ? maxSide / longEdge : 1;
+  const width = Math.max(1, Math.round(natW * ratio));
+  const height = Math.max(1, Math.round(natH * ratio));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+
+  const isJpeg = mimeType === "image/jpeg";
+  if (isJpeg) {
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, width, height);
+  } else {
+    ctx.clearRect(0, 0, width, height);
+  }
+
+  if (includeBase) {
+    ctx.drawImage(img, 0, 0, width, height);
+  }
+
+  drawPageAnnotationsOnCanvas(ctx, page, width, height, {
+    fontPreset,
+    transparentBg: !includeBase && !isJpeg,
+    compareOriginal: false,
+    showArrows,
+  });
+
+  return canvas.toDataURL(mimeType, quality);
+}
+
+/**
+ * 导出 1：单页合成图 PNG（原图原始分辨率 + 当前可见四色批注与自由笔迹）
+ */
+export async function exportMergedPng(state, imgElement) {
+  if (!state.image || !imgElement || !imgElement.naturalWidth) {
+    throw new Error("请先上传笔记图片");
+  }
+
+  const width = imgElement.naturalWidth || state.image.width;
+  const height = imgElement.naturalHeight || state.image.height;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+
+  ctx.drawImage(imgElement, 0, 0, width, height);
+  const drawnCount = drawPageAnnotationsOnCanvas(ctx, state, width, height, {
+    fontPreset: state.fontPreset,
+    transparentBg: false,
+    compareOriginal: state.compareOriginal,
+    showArrows: Boolean(state.showArrows),
+  });
+
+  const blob = await canvasToPngBlob(canvas);
+  triggerBlobDownload(blob, "墨伴_批注合成.png");
+  return { width, height, drawnCount };
+}
+
+/**
+ * 导出 2：单页纯批注层 PNG（透明背景 + 当前可见四色批注与自由笔迹）
+ */
+export async function exportOverlayPng(state, imgElement) {
+  if (!state.image) {
+    throw new Error("请先上传笔记图片");
+  }
+
+  const { canvas, width, height, drawnCount } = buildOverlayCanvas(state, imgElement);
+  const blob = await canvasToPngBlob(canvas);
+  triggerBlobDownload(blob, "墨伴_纯批注层.png");
+  return { width, height, drawnCount };
+}
+
+/**
+ * 导出 3：一键复制透明背景纯批注层 PNG 到系统剪贴板
+ */
+export async function copyOverlayPngToClipboard(state, imgElement) {
+  if (!state.image) {
+    throw new Error("请先上传笔记图片");
+  }
+
+  if (
+    !navigator.clipboard ||
+    typeof navigator.clipboard.write !== "function" ||
+    typeof window.ClipboardItem !== "function"
+  ) {
+    throw new Error("当前浏览器环境不支持直接复制透明 PNG，请点击「纯批注层 PNG」下载使用");
+  }
+
+  const { canvas, width, height, drawnCount } = buildOverlayCanvas(state, imgElement);
+  const blob = await canvasToPngBlob(canvas);
+
+  try {
+    await navigator.clipboard.write([new window.ClipboardItem({ "image/png": blob })]);
+  } catch {
+    throw new Error("剪贴板写入被拒绝（请确认在 localhost / HTTPS 页面操作），可改用「纯批注层 PNG」下载");
+  }
+
+  return { width, height, drawnCount };
+}
+
+/**
+ * 导出 4：V2.0 整本多页高清 PDF（逐页离屏合成后调用后端 POST /api/export/pdf）
+ */
+export async function exportNotebookToPdf(
+  pages,
+  fontPreset = "kaiti",
+  onProgress = null,
+  { showArrows = false } = {}
+) {
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new Error("当前没有可导出的笔记页面");
+  }
+  if (pages.length > 50) {
+    throw new Error("单次最多导出 50 页 PDF，请删减部分页面后重试");
+  }
+
+  const encodedPages = [];
+  for (let i = 0; i < pages.length; i += 1) {
+    const page = pages[i];
+    if (typeof onProgress === "function") {
+      onProgress(i + 1, pages.length);
+    }
+    const dataUrl = await renderPageToDataUrl(page, {
+      includeBase: true,
+      mimeType: "image/jpeg",
+      quality: 0.9,
+      fontPreset,
+      maxSide: 2200,
+      showArrows,
+    });
+    encodedPages.push({
+      filename: page.filename || `page_${i + 1}.jpg`,
+      data_url: dataUrl,
+    });
+  }
+
+  const res = await fetch("/api/export/pdf", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: "墨伴_整本批注",
+      pages: encodedPages,
+    }),
+  });
+
+  if (!res.ok) {
+    let detail = `导出 PDF 失败（HTTP ${res.status}）`;
+    try {
+      const errJson = await res.json();
+      if (errJson?.detail) detail = errJson.detail;
+    } catch {
+      // 忽略非 JSON 错误体
+    }
+    throw new Error(detail);
+  }
+
+  const pdfBlob = await res.blob();
+  triggerBlobDownload(pdfBlob, "墨伴_整本批注.pdf");
+  return { pageCount: pages.length };
+}

@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>墨伴 InkMate — 手机拍照秒传</title>
+  <style>
+    :root {
+      --desk-bg: #F3EDE2;
+      --paper: #FCF9F3;
+      --paper-soft: #F6F0E6;
+      --border: #DFD3BF;
+      --ink: #2D261F;
+      --muted: #766A5D;
+      --brand: #3D5A58;
+      --brand-hover: #2E4644;
+      --ok: #15803D;
+      --err: #C81E24;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      color: var(--ink);
+      background-color: var(--desk-bg);
+      background-image: radial-gradient(#D9CEBC 1px, transparent 1px);
+      background-size: 18px 18px;
+      display: flex;
+      justify-content: center;
+      padding: 18px 14px 32px;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: var(--paper);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 22px 18px 24px;
+      box-shadow: 0 12px 30px rgba(66, 48, 28, 0.12);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      align-self: flex-start;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 700;
+    }
+
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .session-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--paper-soft);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--muted);
+      align-self: flex-start;
+    }
+
+    .session-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+    }
+
+    .session-pill.is-error .session-dot {
+      background: var(--err);
+    }
+
+    .preview-box {
+      width: 100%;
+      min-height: 220px;
+      border-radius: 14px;
+      border: 1.5px dashed var(--border);
+      background: var(--paper-soft);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 12px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+
+    .preview-box img {
+      max-width: 100%;
+      max-height: 380px;
+      border-radius: 10px;
+      object-fit: contain;
+      display: none;
+    }
+
+    .preview-box.has-image {
+      padding: 8px;
+      border-style: solid;
+      background: #FFFFFF;
+    }
+
+    .preview-box.has-image img {
+      display: block;
+    }
+
+    .preview-box.has-image .preview-placeholder {
+      display: none;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .btn {
+      width: 100%;
+      min-height: 48px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      font-family: inherit;
+      font-size: 15.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: background-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--brand);
+      color: #FCF9F3;
+    }
+
+    .btn-primary:active:not(:disabled) {
+      background: var(--brand-hover);
+    }
+
+    .btn-secondary {
+      background: var(--paper-soft);
+      border-color: var(--border);
+      color: var(--ink);
+    }
+
+    .status-box {
+      padding: 11px 13px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      display: none;
+    }
+
+    .status-box.is-show {
+      display: block;
+    }
+
+    .status-box.is-ok {
+      background: rgba(21, 128, 61, 0.1);
+      color: var(--ok);
+      border: 1px solid rgba(21, 128, 61, 0.25);
+    }
+
+    .status-box.is-err {
+      background: rgba(200, 30, 36, 0.09);
+      color: var(--err);
+      border: 1px solid rgba(200, 30, 36, 0.25);
+    }
+
+    .status-box.is-info {
+      background: rgba(61, 90, 88, 0.1);
+      color: var(--brand);
+      border: 1px solid rgba(61, 90, 88, 0.25);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <svg viewBox="0 0 28 28" width="32" height="32" fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="24" height="24" rx="7" fill="#3D5A58" />
+        <path d="M9 19.5L11.5 13L18.5 6.5C19.3 5.8 20.5 5.9 21.1 6.7C21.7 7.5 21.6 8.6 20.8 9.3L13.8 15.8L9 19.5Z" stroke="#FBF8F2" stroke-width="1.7" stroke-linejoin="round" />
+        <path d="M8.5 21.5H19.5" stroke="#E5B97A" stroke-width="1.7" stroke-linecap="round" />
+      </svg>
+      <div>
+        <h1 class="title">墨伴 InkMate · 拍照秒传</h1>
+        <p class="subtitle">拍下一页手写笔记，直接推送到电脑端工作台生成四色批注</p>
+      </div>
+    </div>
+
+    <div id="session-pill" class="session-pill">
+      <span class="session-dot"></span>
+      <span id="session-label">正在校验传图会话…</span>
+    </div>
+
+    <div id="preview-box" class="preview-box">
+      <img id="preview-img" alt="笔记照片预览" />
+      <div class="preview-placeholder">
+        <svg viewBox="0 0 40 40" width="42" height="42" fill="none" aria-hidden="true">
+          <rect x="5" y="9" width="30" height="22" rx="4" stroke="#8C7E6D" stroke-width="2" />
+          <circle cx="20" cy="20" r="5" stroke="#8C7E6D" stroke-width="2" />
+          <path d="M14 9L16 6H24L26 9" stroke="#8C7E6D" stroke-width="2" stroke-linejoin="round" />
+        </svg>
+        <p style="margin:8px 0 0;">尚未选择笔记照片</p>
+      </div>
+    </div>
+
+    <!-- 主选图输入（优先唤起后置相机）及相册备选输入 -->
+    <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
+    <input id="album-input" type="file" accept="image/png,image/jpeg,image/webp,image/*" hidden />
+
+    <div class="btn-row">
+      <button id="btn-pick-photo" class="btn btn-secondary" type="button">拍照或从相册选笔记</button>
+      <button id="btn-pick-album" class="btn btn-secondary" type="button" style="min-height:42px;font-size:14px;">从手机相册选择</button>
+      <button id="btn-send" class="btn btn-primary" type="button" disabled>发送到电脑工作台</button>
+    </div>
+
+    <div id="status-box" class="status-box" role="status" aria-live="polite"></div>
+  </main>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const sid = (params.get("sid") || "").trim();
+
+      const sessionPill = document.getElementById("session-pill");
+      const sessionLabel = document.getElementById("session-label");
+      const previewBox = document.getElementById("preview-box");
+      const previewImg = document.getElementById("preview-img");
+      const cameraInput = document.getElementById("camera-input");
+      const albumInput = document.getElementById("album-input");
+      const btnPickPhoto = document.getElementById("btn-pick-photo");
+      const btnPickAlbum = document.getElementById("btn-pick-album");
+      const btnSend = document.getElementById("btn-send");
+      const statusBox = document.getElementById("status-box");
+
+      let selectedFile = null;
+      let previewUrl = "";
+
+      function showStatus(text, kind) {
+        statusBox.textContent = text;
+        statusBox.className = "status-box is-show " + (kind === "ok" ? "is-ok" : kind === "err" ? "is-err" : "is-info");
+      }
+
+      if (!sid) {
+        sessionPill.classList.add("is-error");
+        sessionLabel.textContent = "缺少会话编号（sid），请重新扫描电脑端二维码";
+        btnPickPhoto.disabled = true;
+        btnPickAlbum.disabled = true;
+        showStatus("未识别到有效的传图会话，请在电脑端点击「手机传图」重新扫码。", "err");
+        return;
+      }
+
+      sessionLabel.textContent = "已连接电脑工作台（会话 " + sid.slice(0, 6) + "）";
+
+      function handleFilePicked(file) {
+        if (!file) return;
+        if (previewUrl) {
+          URL.revokeObjectURL(previewUrl);
+        }
+        selectedFile = file;
+        previewUrl = URL.createObjectURL(file);
+        previewImg.src = previewUrl;
+        previewBox.classList.add("has-image");
+        btnSend.disabled = false;
+        btnSend.textContent = "发送到电脑工作台";
+        showStatus("照片已就绪，点击下方按钮发送到电脑端。", "info");
+      }
+
+      btnPickPhoto.addEventListener("click", function () {
+        cameraInput.click();
+      });
+
+      btnPickAlbum.addEventListener("click", function () {
+        albumInput.click();
+      });
+
+      cameraInput.addEventListener("change", function (evt) {
+        const file = evt.target.files && evt.target.files[0];
+        handleFilePicked(file);
+        cameraInput.value = "";
+      });
+
+      albumInput.addEventListener("change", function (evt) {
+        const file = evt.target.files && evt.target.files[0];
+        handleFilePicked(file);
+        albumInput.value = "";
+      });
+
+      btnSend.addEventListener("click", async function () {
+        if (!selectedFile) return;
+        btnSend.disabled = true;
+        btnSend.textContent = "正在发送到电脑…";
+        showStatus("正在通过局域网传送高清笔记照片…", "info");
+
+        try {
+          const formData = new FormData();
+          formData.append("file", selectedFile);
+          const res = await fetch("/api/mobile/upload/" + encodeURIComponent(sid), {
+            method: "POST",
+            body: formData,
+          });
+          let data = null;
+          try {
+            data = await res.json();
+          } catch (_) {
+            data = null;
+          }
+          if (!res.ok) {
+            const msg = (data && data.detail) || ("上传失败（HTTP " + res.status + "）");
+            throw new Error(msg);
+          }
+          showStatus("发送成功！电脑工作台正在铺开笔记并生成四色批注，你也可以直接继续拍下一页。", "ok");
+          btnSend.textContent = "再次发送或继续拍下一页";
+          btnSend.disabled = false;
+        } catch (err) {
+          showStatus(err.message || "发送失败，请确认电脑与手机在同一 Wi-Fi 下。", "err");
+          btnSend.textContent = "重试发送";
+          btnSend.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

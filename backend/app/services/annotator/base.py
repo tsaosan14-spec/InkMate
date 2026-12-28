@@ -1,0 +1,695 @@
+"""批注生成器抽象基类与跨模型复用工具集（V1.5 支持局部框选精批与单条追问）。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import math
+import random
+import re
+import uuid
+from abc import ABC, abstractmethod
+from typing import Any
+
+from PIL import Image, ImageOps
+
+import app.config as app_config
+from app.config import CATEGORY_META
+from app.core.models import AnnotationItem, ImageAnalysis, Rect
+
+VALID_CATEGORIES = ("correction", "supplement", "encouragement", "inspiration")
+VALID_MARK_TYPES = ("circle", "underline", "wavy", "check", "bracket")
+MAX_CUSTOM_HINT_CHARS = 120
+MAX_FOLLOWUP_HISTORY = 6
+
+# 当 app.config 尚未注入预设常量时的安全兜底（优先动态读取 app.config 中的权威定义）
+FALLBACK_SUBJECT_PRESETS: dict[str, dict[str, str]] = {
+    "general": {
+        "label": "自动识别",
+        "desc": "按笔记内容自动匹配学科",
+        "prompt_focus": "自动识别笔记所属学科，重点关注概念准确性、逻辑连贯性与核心考点。",
+    },
+    "english": {
+        "label": "英语作文/阅读",
+        "desc": "语法搭配、高级替换词与解题策略",
+        "prompt_focus": (
+            "这是英语学习/写作/阅读笔记。红纠错重点查拼写、时态、冠词、固定搭配与中式英语；"
+            "蓝补充提供地道高级替换词、模板连接词或阅读定位技巧；"
+            "紫启发引导举一反三造句或迁移到四六级/考研真题。"
+        ),
+    },
+    "math": {
+        "label": "高数/线代/概率",
+        "desc": "符号、边界条件与定理前提",
+        "prompt_focus": (
+            "这是数学推导笔记。红纠错重点查正负号、移项、边界条件、定义域与定理使用前提；"
+            "蓝补充补全关键跳步、几何直观或常用二级结论；"
+            "紫启发引导思考条件放宽/变式情形。"
+        ),
+    },
+    "cs": {
+        "label": "计算机/代码笔记",
+        "desc": "复杂度、边界用例与底层原理",
+        "prompt_focus": (
+            "这是计算机/算法/编程笔记。红纠错重点查边界条件、空指针/越界、时间空间复杂度误判或概念混淆；"
+            "蓝补充补充实战场景、数据结构对比或工程最佳实践；"
+            "紫启发引导思考更优解法或系统瓶颈。"
+        ),
+    },
+    "humanities": {
+        "label": "思政/文科背诵",
+        "desc": "关键词精准度、答题框架与辨析",
+        "prompt_focus": (
+            "这是文科/思政/专业背诵笔记。红纠错重点查专有名词表述偏差、易混概念张冠李戴；"
+            "蓝补充提炼记忆口诀、逻辑层次或常考材料结合点；"
+            "紫启发引导联系热点案例或对比相近知识点。"
+        ),
+    },
+}
+
+FALLBACK_STYLE_PRESETS: dict[str, dict[str, str]] = {
+    "gentle": {
+        "label": "温柔伴学",
+        "desc": "耐心鼓励、温和提醒",
+        "prompt_tone": "语气像温暖细心的学长/学姐，纠错委婉清晰，多给具体正向肯定和温和引导。",
+    },
+    "strict": {
+        "label": "严厉挑刺",
+        "desc": "直击痛点、不留情面",
+        "prompt_tone": "语气像严谨的阅卷老师，一针见血指出漏洞、不规范表述和失分风险，干练犀利不废话。",
+    },
+    "exam": {
+        "label": "考点提分",
+        "desc": "紧扣得分点与高频坑",
+        "prompt_tone": "语气紧扣期末/四六级/考研评分标准，每条批注都直指得分关键词、高频易错坑和可背诵的提分模板。",
+    },
+}
+
+
+# 单张 1024px 笔记图像输入估算基线 Token 数
+IMAGE_BASE_ESTIMATE_TOKENS = 520
+
+
+def make_empty_usage() -> dict[str, int | bool]:
+    """返回标准零消耗 Token 用量结构。"""
+    return {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "estimated": False,
+    }
+
+
+def estimate_text_tokens(text: str) -> int:
+    """按中英文字符占比粗略估算文本 Token 数（用于 SDK 未返回 usage 时的透明兜底）。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return 0
+    ascii_cnt = sum(1 for ch in cleaned if ord(ch) < 128)
+    non_ascii_cnt = len(cleaned) - ascii_cnt
+    return max(1, int(round(non_ascii_cnt * 0.72 + ascii_cnt * 0.30)))
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    """安全将值转为非负整数，非法或 None 返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return None
+    return num if num >= 0 else None
+
+
+def build_usage_dict(
+    input_tokens: Any,
+    output_tokens: Any,
+    total_tokens: Any,
+    *,
+    prompt_text: str,
+    output_text: str,
+    has_image: bool = True,
+) -> dict[str, int | bool]:
+    """优先使用模型返回的真实 Token 用量，缺失时透明估算并标记 estimated=True。"""
+    in_tok = _safe_nonneg_int(input_tokens)
+    out_tok = _safe_nonneg_int(output_tokens)
+    tot_tok = _safe_nonneg_int(total_tokens)
+
+    if in_tok is not None and out_tok is not None and (in_tok > 0 or out_tok > 0):
+        total = tot_tok if (tot_tok is not None and tot_tok >= in_tok + out_tok) else (in_tok + out_tok)
+        return {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": total,
+            "estimated": False,
+        }
+
+    if tot_tok is not None and tot_tok > 0:
+        est_out = out_tok if out_tok is not None else min(tot_tok, estimate_text_tokens(output_text))
+        est_in = in_tok if in_tok is not None else max(0, tot_tok - est_out)
+        return {
+            "input_tokens": est_in,
+            "output_tokens": est_out,
+            "total_tokens": tot_tok,
+            "estimated": False,
+        }
+
+    # 响应未携带真实用量：按输入提示词 + 图像基线（约 520）+ 输出字符数做透明估算
+    est_in = estimate_text_tokens(prompt_text) + (IMAGE_BASE_ESTIMATE_TOKENS if has_image else 0)
+    est_out = estimate_text_tokens(output_text)
+    return {
+        "input_tokens": est_in,
+        "output_tokens": est_out,
+        "total_tokens": est_in + est_out,
+        "estimated": True,
+    }
+
+
+class BaseAnnotator(ABC):
+    """所有批注生成器（Mock / Gemini / OpenAI 兼容）必须实现的统一接口。"""
+
+    def __init__(self) -> None:
+        self.last_usage: dict[str, int | bool] = make_empty_usage()
+        self.last_page_summary: str = ""
+
+    @abstractmethod
+    def generate(
+        self,
+        analysis: ImageAnalysis,
+        image_bytes: bytes | None = None,
+        subject: str = "general",
+        style: str = "gentle",
+        custom_hint: str = "",
+    ) -> list[AnnotationItem]:
+        """根据整页图像分析结果及学科、风格、自定义要求生成结构化批注列表。"""
+        raise NotImplementedError
+
+    def generate_region(
+        self,
+        analysis: ImageAnalysis,
+        crop_box: Rect,
+        image_bytes: bytes | None = None,
+        *,
+        subject: str = "general",
+        style: str = "gentle",
+        custom_hint: str = "",
+        existing_annotations: list[AnnotationItem] | None = None,
+    ) -> list[AnnotationItem]:
+        """针对用户框选的局部区域生成 2~3 条深度精批（默认未实现，由子类覆盖）。"""
+        _ = (analysis, crop_box, image_bytes, subject, style, custom_hint, existing_annotations)
+        raise NotImplementedError("当前批注器尚未实现局部框选精批功能。")
+
+    def followup(
+        self,
+        annotation_text: str,
+        category: str,
+        question: str,
+        *,
+        subject: str = "general",
+        style: str = "gentle",
+        history: list[dict[str, str]] | None = None,
+    ) -> str:
+        """围绕单条批注回答学生的进一步追问（默认未实现，由子类覆盖）。"""
+        _ = (annotation_text, category, question, subject, style, history)
+        raise NotImplementedError("当前批注器尚未实现单条批注追问功能。")
+
+
+def get_subject_preset(subject: str) -> tuple[str, dict[str, str]]:
+    """安全读取学科预设配置，未知学科自动回退 general。"""
+    presets = getattr(app_config, "SUBJECT_PRESETS", FALLBACK_SUBJECT_PRESETS)
+    key = (subject or "general").strip().lower()
+    if key not in presets:
+        key = "general"
+    return key, presets[key]
+
+
+def get_style_preset(style: str) -> tuple[str, dict[str, str]]:
+    """安全读取风格预设配置，未知风格自动回退 gentle。"""
+    presets = getattr(app_config, "STYLE_PRESETS", FALLBACK_STYLE_PRESETS)
+    key = (style or "gentle").strip().lower()
+    if key not in presets:
+        key = "gentle"
+    return key, presets[key]
+
+
+def sanitize_custom_hint(custom_hint: str, max_len: int = MAX_CUSTOM_HINT_CHARS) -> str:
+    """清洗学生自定义补充要求：去首尾空白、折叠换行与多余空格并截断至 max_len 字。"""
+    collapsed = re.sub(r"\s+", " ", (custom_hint or "").strip())
+    if len(collapsed) > max_len:
+        collapsed = collapsed[:max_len].strip()
+    return collapsed
+
+
+def sanitize_tags(raw_tags: Any, max_tags: int = 3, max_len: int = 10) -> list[str]:
+    """清洗单条批注的考点标签：去空、去 # 前缀、去重、单条 <= 10 字、最多 3 个。"""
+    if not raw_tags:
+        return []
+    if isinstance(raw_tags, str):
+        candidates = re.split(r"[,，、;；\s]+", raw_tags)
+    elif isinstance(raw_tags, (list, tuple, set)):
+        candidates = list(raw_tags)
+    else:
+        return []
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        tag = re.sub(r"\s+", " ", str(raw or "").strip()).lstrip("#").strip()
+        if not tag:
+            continue
+        if len(tag) > max_len:
+            tag = tag[:max_len].strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            cleaned.append(tag)
+        if len(cleaned) >= max_tags:
+            break
+    return cleaned
+
+
+def sanitize_page_summary(raw_text: Any, max_len: int = 18) -> str:
+    """清洗整页一句话主题摘要：去换行与多余空白、去引号，截断至最多 18 字。"""
+    if raw_text is None:
+        return ""
+    collapsed = re.sub(r"\s+", " ", str(raw_text).strip())
+    collapsed = collapsed.strip("\"'“”《》【】").rstrip("。！!；;，,")
+    if len(collapsed) > max_len:
+        collapsed = collapsed[:max_len].strip()
+    return collapsed
+
+
+def normalize_crop_box(crop_box: Rect) -> Rect:
+    """规范化用户框选区域，确保坐标位于 [0, 1] 且宽高不小于安全下限。"""
+    x = max(0.0, min(0.96, float(crop_box.x)))
+    y = max(0.0, min(0.96, float(crop_box.y)))
+    w = max(0.04, min(1.0 - x, float(crop_box.w)))
+    h = max(0.04, min(1.0 - y, float(crop_box.h)))
+    return Rect(round(x, 4), round(y, 4), round(w, 4), round(h, 4))
+
+
+def prepare_full_image_base64(
+    image_bytes: bytes,
+    max_side: int = 1024,
+    quality: int = 82,
+) -> str:
+    """按 EXIF 方向校正后等比缩放到长边 <= max_side，转为 JPEG 并编码 base64。"""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        w, h = img.size
+        longest = max(w, h)
+        if longest > max_side:
+            scale = max_side / float(longest)
+            new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+            img = img.resize(new_size, Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def prepare_cropped_image_base64(
+    image_bytes: bytes,
+    crop_box: Rect,
+    max_side: int = 1024,
+    quality: int = 84,
+) -> str:
+    """按 EXIF 方向校正后精确裁剪局部高清子图，缩放长边 <= max_side 并转 JPEG base64。"""
+    norm_crop = normalize_crop_box(crop_box)
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        w, h = img.size
+        left = max(0, min(w - 2, int(math.floor(norm_crop.x * w))))
+        top = max(0, min(h - 2, int(math.floor(norm_crop.y * h))))
+        right = max(left + 2, min(w, int(math.ceil(norm_crop.x2 * w))))
+        bottom = max(top + 2, min(h, int(math.ceil(norm_crop.y2 * h))))
+
+        cropped = img.crop((left, top, right, bottom))
+        cw, ch = cropped.size
+        longest = max(cw, ch)
+        if longest > max_side:
+            scale = max_side / float(longest)
+            new_size = (max(1, int(round(cw * scale))), max(1, int(round(ch * scale))))
+            cropped = cropped.resize(new_size, Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        cropped.save(buf, format="JPEG", quality=quality, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def build_ink_grid_with_occupied(
+    ink_grid: list[list[float]],
+    existing_annotations: list[AnnotationItem] | None,
+    pad: float = 0.012,
+) -> list[list[float]]:
+    """复制 ink_grid 并将画布上已有批注框对应网格标记为 0.95 高占区，避免新精批压住旧框。"""
+    if not ink_grid or not ink_grid[0]:
+        grid = [[0.0] * 48 for _ in range(64)]
+    else:
+        grid = [list(row) for row in ink_grid]
+
+    if not existing_annotations:
+        return grid
+
+    rows = len(grid)
+    cols = len(grid[0])
+    for item in existing_annotations:
+        if not getattr(item, "visible", True):
+            continue
+        bx0 = max(0.0, item.box.x - pad)
+        by0 = max(0.0, item.box.y - pad)
+        bx1 = min(1.0, item.box.x2 + pad)
+        by1 = min(1.0, item.box.y2 + pad)
+        c0 = max(0, min(cols - 1, int(math.floor(bx0 * cols))))
+        c1 = max(c0 + 1, min(cols, int(math.ceil(bx1 * cols))))
+        r0 = max(0, min(rows - 1, int(math.floor(by0 * rows))))
+        r1 = max(r0 + 1, min(rows, int(math.ceil(by1 * rows))))
+        for r in range(r0, r1):
+            row_ref = grid[r]
+            for c in range(c0, c1):
+                if row_ref[c] < 0.95:
+                    row_ref[c] = 0.95
+    return grid
+
+
+def parse_vision_payload(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """容错清洗并解析视觉模型返回的 JSON，同时提取顶层 page_summary 与 annotations 数组。"""
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise RuntimeError("模型返回了空响应，无法解析批注内容。")
+
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE)
+    if fenced:
+        cleaned = fenced.group(1).strip()
+
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError:
+        obj_match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", cleaned)
+        if not obj_match:
+            raise RuntimeError("模型返回内容不是合法 JSON 格式，请重试。")
+        try:
+            payload = json.loads(obj_match.group(1))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("模型返回的 JSON 格式解析失败，请重试。") from exc
+
+    page_summary = ""
+    if isinstance(payload, dict):
+        page_summary = sanitize_page_summary(payload.get("page_summary"))
+        items = payload.get("annotations")
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        items = None
+
+    if not isinstance(items, list):
+        raise RuntimeError("模型返回 JSON 缺少 annotations 列表。")
+
+    return page_summary, [item for item in items if isinstance(item, dict)]
+
+
+def parse_annotations_json(raw_text: str) -> list[dict[str, Any]]:
+    """容错清洗并解析视觉模型返回的 JSON 批注数组（向后兼容旧接口）。"""
+    _, items = parse_vision_payload(raw_text)
+    return items
+
+
+def box2d_to_page_rect(box_2d: Any, paper_bounds: Rect | None) -> Rect | None:
+    """将整页坐标 [ymin, xmin, ymax, xmax]（0~1000）安全转换为归一化 Rect 并裁剪进纸面。"""
+    if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+        return None
+    try:
+        ymin, xmin, ymax, xmax = (float(v) for v in box_2d)
+    except (TypeError, ValueError):
+        return None
+
+    scale = 1.0 if max(abs(ymin), abs(xmin), abs(ymax), abs(xmax)) <= 1.0 else 1000.0
+    y0 = max(0.0, min(1.0, ymin / scale))
+    x0 = max(0.0, min(1.0, xmin / scale))
+    y1 = max(0.0, min(1.0, ymax / scale))
+    x1 = max(0.0, min(1.0, xmax / scale))
+    if y1 <= y0 + 0.002 or x1 <= x0 + 0.002:
+        return None
+
+    if paper_bounds is not None:
+        pb = paper_bounds.clamped(0.01)
+        ix0 = max(x0, pb.x)
+        iy0 = max(y0, pb.y)
+        ix1 = min(x1, pb.x2)
+        iy1 = min(y1, pb.y2)
+        orig_area = max(1e-6, (x1 - x0) * (y1 - y0))
+        inter_area = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+        if inter_area / orig_area < 0.25:
+            return None
+        x0, y0, x1, y1 = ix0, iy0, ix1, iy1
+
+    w = max(0.03, min(0.65, x1 - x0))
+    h = max(0.022, min(0.35, y1 - y0))
+    return Rect(x0, y0, w, h).clamped(0.02)
+
+
+def map_local_box2d_to_page_rect(
+    box_2d: Any,
+    crop_box: Rect,
+    paper_bounds: Rect | None = None,
+) -> Rect | None:
+    """将局部子图坐标 [ymin, xmin, ymax, xmax]（0~1000）精准逆映射回整页归一化坐标系。"""
+    if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+        return None
+    try:
+        ymin, xmin, ymax, xmax = (float(v) for v in box_2d)
+    except (TypeError, ValueError):
+        return None
+
+    scale = 1.0 if max(abs(ymin), abs(xmin), abs(ymax), abs(xmax)) <= 1.0 else 1000.0
+    ly0 = max(0.0, min(1.0, ymin / scale))
+    lx0 = max(0.0, min(1.0, xmin / scale))
+    ly1 = max(0.0, min(1.0, ymax / scale))
+    lx1 = max(0.0, min(1.0, xmax / scale))
+    if ly1 <= ly0 + 0.002 or lx1 <= lx0 + 0.002:
+        return None
+
+    norm_crop = normalize_crop_box(crop_box)
+    page_x = norm_crop.x + lx0 * norm_crop.w
+    page_y = norm_crop.y + ly0 * norm_crop.h
+    page_w = max(0.025, (lx1 - lx0) * norm_crop.w)
+    page_h = max(0.02, (ly1 - ly0) * norm_crop.h)
+
+    rect = Rect(page_x, page_y, page_w, page_h).clamped(0.015)
+    if paper_bounds is not None:
+        pb = paper_bounds.clamped(0.01)
+        x = max(pb.x, min(rect.x, pb.x2 - min(rect.w, pb.w)))
+        y = max(pb.y, min(rect.y, pb.y2 - min(rect.h, pb.h)))
+        w = min(rect.w, pb.x2 - x)
+        h = min(rect.h, pb.y2 - y)
+        rect = Rect(round(x, 4), round(y, 4), round(max(0.02, w), 4), round(max(0.02, h), 4))
+    return rect
+
+
+def build_draft_annotations_from_raw(
+    raw_items: list[dict[str, Any]],
+    analysis: ImageAnalysis,
+    *,
+    source: str,
+    crop_box: Rect | None = None,
+    max_items: int = 6,
+    id_prefix: str = "ann",
+) -> list[AnnotationItem]:
+    """将模型返回的原始批注列表规范化为 AnnotationItem 草稿列表。"""
+    seed_src = f"{analysis.image_id or 'inkmate'}:{source}:{id_prefix}"
+    seed_int = int.from_bytes(hashlib.sha256(seed_src.encode("utf-8")).digest()[:8], "big")
+    rng = random.Random(seed_int)
+    paper = analysis.paper_bounds
+
+    draft_items: list[AnnotationItem] = []
+    for raw in raw_items[:max_items]:
+        text = str(raw.get("text", "")).strip()
+        if not text:
+            continue
+
+        if crop_box is not None:
+            anchor = map_local_box2d_to_page_rect(raw.get("box_2d"), crop_box, paper_bounds=paper)
+        else:
+            anchor = box2d_to_page_rect(raw.get("box_2d"), paper_bounds=paper)
+        if anchor is None:
+            continue
+
+        category = str(raw.get("category", "supplement")).strip().lower()
+        if category not in CATEGORY_META:
+            category = "supplement"
+        meta = CATEGORY_META[category]
+
+        mark_type = str(raw.get("mark_type", "")).strip().lower()
+        if mark_type not in VALID_MARK_TYPES:
+            mark_type = str(meta["default_mark"])
+
+        rotation = round(rng.uniform(-2.0, 2.0), 2)
+        if id_prefix == "reg":
+            item_id = f"reg_{uuid.uuid4().hex[:6]}"
+        else:
+            item_id = f"{id_prefix}-{len(draft_items) + 1}"
+
+        init_box = Rect(
+            x=min(0.70, anchor.x2 + 0.04),
+            y=anchor.y,
+            w=0.24,
+            h=0.085,
+        ).clamped(0.02)
+
+        draft_items.append(
+            AnnotationItem(
+                id=item_id,
+                category=category,
+                color=meta["color"],
+                text=text,
+                anchor=anchor,
+                box=init_box,
+                visible=True,
+                mark_type=mark_type,
+                font_size=22,
+                rotation=rotation,
+                strokes=[],
+                source=source,
+                tags=sanitize_tags(raw.get("tags")),
+                mastery="new",
+            )
+        )
+    return draft_items
+
+
+def build_vision_prompt(
+    paper_bounds: Rect | None,
+    subject: str = "general",
+    style: str = "gentle",
+    custom_hint: str = "",
+) -> str:
+    """构造结合学科预设、批注风格与学生特别关注的整页视觉批注提示词。"""
+    _, subject_meta = get_subject_preset(subject)
+    _, style_meta = get_style_preset(style)
+    cleaned_hint = sanitize_custom_hint(custom_hint)
+
+    paper_hint = ""
+    if paper_bounds is not None:
+        ymin = int(round(paper_bounds.y * 1000))
+        xmin = int(round(paper_bounds.x * 1000))
+        ymax = int(round(paper_bounds.y2 * 1000))
+        xmax = int(round(paper_bounds.x2 * 1000))
+        paper_hint = (
+            f"\n- 参考有效纸面区域大约在 [ymin={ymin}, xmin={xmin}, ymax={ymax}, xmax={xmax}] 内部，"
+            "所有 box_2d 请严格落在此纸面文字上。"
+        )
+
+    custom_hint_block = ""
+    if cleaned_hint:
+        custom_hint_block = (
+            f"\n【学生本次特别关注要求】\n"
+            f"- {cleaned_hint}\n"
+            f"- 请在生成的四色批注中优先回应上述特别要求。"
+        )
+
+    return (
+        "你是专业、言简意赅的学习伴侣「墨伴 InkMate」。"
+        "请仔细阅读这张学生手写或印刷笔记图片，"
+        "像优秀老师写在页边的精炼笔记一样，给出 4 到 6 条高质量中文批注。\n"
+        f"【学科批注重心（{subject_meta['label']}）】\n"
+        f"- {subject_meta['prompt_focus']}\n"
+        f"【批注表达风格（{style_meta['label']}）】\n"
+        f"- {style_meta['prompt_tone']}"
+        f"{custom_hint_block}\n"
+        "【硬性要求】\n"
+        "1. 尽量覆盖全部四种学习批注颜色语义：\n"
+        "   - correction（红纠错）：指出拼写/语法/符号/公式/概念易错点或需要订正之处；\n"
+        "   - supplement（蓝补充）：补充关键前提条件、固定搭配、延伸用法或记忆技巧；\n"
+        "   - encouragement（绿鼓励）：肯定清晰的结构整理、工整书写或准确推导思路；\n"
+        "   - inspiration（紫启发）：提出一个简短的举一反三思考题或对比联想。\n"
+        "2. 每条 text 严格控制在 12~34 个汉字，精炼自然，禁止写长篇大论或分条罗列。\n"
+        "3. 每条 box_2d 必须是紧贴对应真实文字词句的 [ymin, xmin, ymax, xmax]（0~1000 整数坐标）。\n"
+        "   严禁框选桌面背景、纸张边缘阴影、纯空白区域或活页纸打孔黑洞！\n"
+        "4. mark_type 仅限 circle / underline / wavy / check / bracket，结合批注语义合理搭配：\n"
+        "   通常纠错用 circle，补充用 underline 或 bracket，鼓励用 check，启发用 wavy。\n"
+        "5. 请额外在顶层提供 page_summary（<=18 字的一句话页面核心主题，如“英语优缺点作文与阅读匹配策略”），\n"
+        "   并在每条批注中提供 tags（1~2 个简短知识点标签数组，如 [\"同义替换\", \"议论文\"]，每条 <=10 字）。\n"
+        "6. 请严格输出符合 JSON Schema 的纯 JSON，顶层格式为 {\"page_summary\": \"...\", \"annotations\": [...]}，不要附加任何解释文字。"
+        f"{paper_hint}"
+    )
+
+
+def build_region_vision_prompt(
+    subject: str = "general",
+    style: str = "gentle",
+    custom_hint: str = "",
+) -> str:
+    """构造面向局部放大裁剪子图的「框选精批」提示词（2~3 条深度批注）。"""
+    _, subject_meta = get_subject_preset(subject)
+    _, style_meta = get_style_preset(style)
+    cleaned_hint = sanitize_custom_hint(custom_hint)
+
+    custom_hint_block = ""
+    if cleaned_hint:
+        custom_hint_block = (
+            f"\n【学生本次特别关注要求】\n"
+            f"- {cleaned_hint}\n"
+            f"- 请优先针对该要求深度精批。"
+        )
+
+    return (
+        "你是专业、细致的学习伴侣「墨伴 InkMate」。"
+        "这张图是学生从整页笔记中特意框选放大、希望你做「局部深度精批」的区域。\n"
+        f"【学科批注重心（{subject_meta['label']}）】\n"
+        f"- {subject_meta['prompt_focus']}\n"
+        f"【批注表达风格（{style_meta['label']}）】\n"
+        f"- {style_meta['prompt_tone']}"
+        f"{custom_hint_block}\n"
+        "【硬性要求】\n"
+        "1. 请针对这张局部放大图中的细节文字/公式/语句，给出 2 到 3 条高含金量的中文深度批注。\n"
+        "2. 优先给出最关键的 correction（红纠错）与 supplement（蓝补充）或 inspiration（紫启发），每条 14~36 个汉字，切中要害。\n"
+        "3. 每条 box_2d 必须是当前局部放大图坐标系下的 [ymin, xmin, ymax, xmax]（0~1000 整数），紧贴对应局部词句。\n"
+        "4. mark_type 仅限 circle / underline / wavy / check / bracket，每条可附 1~2 个简短考点标签 tags（如 [\"固定搭配\"]）。\n"
+        "5. 严格输出纯 JSON，格式为 {\"annotations\": [...]}，不要附加任何解释文字。"
+    )
+
+
+def build_followup_prompt(
+    annotation_text: str,
+    category: str,
+    question: str,
+    *,
+    subject: str = "general",
+    style: str = "gentle",
+    history: list[dict[str, str]] | None = None,
+) -> str:
+    """构造单条批注「追问 AI」的教学解答提示词（融合最近最多 6 轮对话历史）。"""
+    _, subject_meta = get_subject_preset(subject)
+    _, style_meta = get_style_preset(style)
+    cat_label = CATEGORY_META.get(category, {}).get("label", category or "批注")
+
+    history_lines: list[str] = []
+    if history:
+        for turn in history[-MAX_FOLLOWUP_HISTORY:]:
+            if not isinstance(turn, dict):
+                continue
+            role = str(turn.get("role", "user")).strip().lower()
+            content = str(turn.get("text") or turn.get("content") or "").strip()
+            if not content:
+                continue
+            speaker = "学生" if role == "user" else "墨伴"
+            history_lines.append(f"- {speaker}：{content[:260]}")
+
+    history_block = ""
+    if history_lines:
+        history_block = "\n【此前追问对话（最近轮次）】\n" + "\n".join(history_lines)
+
+    return (
+        "你是学习伴侣「墨伴 InkMate」，正在针对笔记上的一条批注为学生做一对一答疑。\n"
+        f"【学科背景】{subject_meta['label']}（{subject_meta['prompt_focus']}）\n"
+        f"【回复风格】{style_meta['label']}（{style_meta['prompt_tone']}）\n"
+        f"【原批注类型】{cat_label}\n"
+        f"【原批注内容】{annotation_text.strip()}"
+        f"{history_block}\n"
+        f"【学生最新追问】{question.strip()}\n"
+        "【回答要求】\n"
+        "1. 用清晰自然的中文直接作答，篇幅控制在 120~260 字，不要输出 JSON 或冗长套话。\n"
+        "2. 先直击核心原因或结论，再给出 1 个具体例子/对比或解题步骤，帮助学生立刻搞懂。\n"
+        "3. 如适合，末尾可附带 1 句简短自测小提示。"
+    )

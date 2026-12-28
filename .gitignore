@@ -1,0 +1,21 @@
+# 本地环境与密钥文件（严禁提交到版本库）
+.env
+.env.*
+!.env.example
+
+# Python 编译缓存与虚拟环境
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 墨伴本地缓存、磁盘备份保险箱与运行日志
+.inkmate_cache/
+.inkmate_backups/
+*.log
+
+# 系统临时文件
+.DS_Store
+Thumbs.db
+desktop.ini
