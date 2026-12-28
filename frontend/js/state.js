@@ -182,7 +182,7 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
     visible: raw?.visible !== false,
     mark_type: MARK_TYPE_LABELS[raw?.mark_type] ? raw.mark_type : catMeta.default_mark || "circle",
     font_size: clamp(Math.round(Number(raw?.font_size ?? DEFAULT_FONT_SIZE)), MIN_FONT_SIZE, MAX_FONT_SIZE),
-    rotation: clamp(Number(raw?.rotation ?? 0), -6, 6),
+    rotation: clamp(Number(raw?.rotation ?? 0), -8, 8),
     anchor,
     box,
     strokes,
@@ -319,6 +319,7 @@ class AppStore {
       annotations: [],
       freehandStrokes: [],
       selectedId: null,
+      selectedIds: [], // V1.5.0 多选批注 ID 列表（始终与 selectedId 同步）
       visibleLayers: defaultLayerVisibility(),
       layerVisibility: defaultLayerVisibility(),
 
@@ -402,6 +403,7 @@ class AppStore {
       this.state.annotations = [];
       this.state.freehandStrokes = [];
       this.state.selectedId = null;
+      this.state.selectedIds = [];
       const lv = defaultLayerVisibility();
       this.state.visibleLayers = lv;
       this.state.layerVisibility = lv;
@@ -431,6 +433,7 @@ class AppStore {
     this.state.annotations = page.annotations;
     this.state.freehandStrokes = page.freehandStrokes;
     this.state.selectedId = null;
+    this.state.selectedIds = [];
 
     const lv = { ...defaultLayerVisibility(), ...page.layerVisibility };
     this.state.visibleLayers = lv;
@@ -520,8 +523,9 @@ class AppStore {
     if (!allowed.has(tool)) return;
     if (this.state.activeTool === tool) return;
     this.state.activeTool = tool;
-    if (tool !== "select" && this.state.selectedId) {
+    if (tool !== "select" && (this.state.selectedId || this.state.selectedIds.length > 0)) {
       this.state.selectedId = null;
+      this.state.selectedIds = [];
     }
     this.notify("tool");
   }
@@ -634,6 +638,7 @@ class AppStore {
       this.state.activeTool = "select";
       this.state.compareOriginal = false;
       this.state.selectedId = null;
+      this.state.selectedIds = [];
     }
     this.notify("cloze");
   }
@@ -751,21 +756,32 @@ class AppStore {
 
   /** 上下调整页面顺序（delta = -1 上移，+1 下移） */
   movePage(index, delta) {
-    const targetIdx = index + delta;
+    return this.reorderPage(index, index + delta);
+  }
+
+  /** V1.5.0 拖拽或按钮调整任意两页顺序，保持当前激活页跟着移动不跳页 */
+  reorderPage(fromIndex, toIndex) {
+    const len = this.state.pages.length;
     if (
-      index < 0 ||
-      index >= this.state.pages.length ||
-      targetIdx < 0 ||
-      targetIdx >= this.state.pages.length
+      !Number.isInteger(fromIndex) ||
+      !Number.isInteger(toIndex) ||
+      fromIndex < 0 ||
+      fromIndex >= len ||
+      toIndex < 0 ||
+      toIndex >= len ||
+      fromIndex === toIndex
     ) {
       return false;
     }
     this._flushActivePageFromState();
     const activePageId = this.getActivePage()?.id;
-    const [moved] = this.state.pages.splice(index, 1);
-    this.state.pages.splice(targetIdx, 0, moved);
+    const [moved] = this.state.pages.splice(fromIndex, 1);
+    this.state.pages.splice(toIndex, 0, moved);
     if (activePageId) {
-      this.state.activePageIndex = this.state.pages.findIndex((p) => p.id === activePageId);
+      const nextActiveIdx = this.state.pages.findIndex((p) => p.id === activePageId);
+      if (nextActiveIdx !== -1) {
+        this.state.activePageIndex = nextActiveIdx;
+      }
     }
     this.notify("pages-meta");
     return true;
@@ -1013,15 +1029,25 @@ class AppStore {
     return this.historyIndex >= 0 && this.historyIndex < this.history.length - 1;
   }
 
+  /** 同步裁剪当前选中 ID 集合，过滤掉已不存在的批注 ID */
+  _pruneSelection() {
+    const existing = new Set(this.state.annotations.map((a) => a.id));
+    this.state.selectedIds = (this.state.selectedIds || []).filter((id) => existing.has(id));
+    if (this.state.selectedId && !existing.has(this.state.selectedId)) {
+      this.state.selectedId = this.state.selectedIds[this.state.selectedIds.length - 1] || null;
+    }
+    if (!this.state.selectedId && this.state.selectedIds.length > 0) {
+      this.state.selectedId = this.state.selectedIds[this.state.selectedIds.length - 1];
+    }
+  }
+
   undo() {
     if (!this.canUndo()) return false;
     this.historyIndex -= 1;
     const snap = this.history[this.historyIndex];
     this.state.annotations = deepClone(snap.annotations);
     this.state.freehandStrokes = deepClone(snap.freehandStrokes || []);
-    if (this.state.selectedId && !this.getAnnotationById(this.state.selectedId)) {
-      this.state.selectedId = null;
-    }
+    this._pruneSelection();
     this._flushActivePageFromState();
     this.notify("history");
     return true;
@@ -1033,9 +1059,7 @@ class AppStore {
     const snap = this.history[this.historyIndex];
     this.state.annotations = deepClone(snap.annotations);
     this.state.freehandStrokes = deepClone(snap.freehandStrokes || []);
-    if (this.state.selectedId && !this.getAnnotationById(this.state.selectedId)) {
-      this.state.selectedId = null;
-    }
+    this._pruneSelection();
     this._flushActivePageFromState();
     this.notify("history");
     return true;
@@ -1051,10 +1075,114 @@ class AppStore {
     return this.state.selectedId ? this.getAnnotationById(this.state.selectedId) : null;
   }
 
+  /** V1.5.0 获取当前所有选中的批注对象数组 */
+  getSelectedAnnotations() {
+    const idSet = new Set(this.state.selectedIds || []);
+    if (idSet.size === 0 && this.state.selectedId) {
+      idSet.add(this.state.selectedId);
+    }
+    return this.state.annotations.filter((item) => idSet.has(item.id));
+  }
+
+  /** 单选批注（100% 向后兼容，自动同步 selectedIds） */
   selectAnnotation(id) {
-    if (this.state.selectedId === id) return;
-    this.state.selectedId = id || null;
+    const nextId = id || null;
+    const nextIds = nextId ? [nextId] : [];
+    const sameSingle =
+      this.state.selectedId === nextId &&
+      this.state.selectedIds.length === nextIds.length &&
+      this.state.selectedIds[0] === nextIds[0];
+    if (sameSingle) return;
+    this.state.selectedId = nextId;
+    this.state.selectedIds = nextIds;
     this.notify("selection");
+  }
+
+  /** V1.5.0 Shift + 点击增减多选，同步更新 selectedId 为最后选中的项 */
+  toggleSelectAnnotation(id) {
+    if (!id || !this.getAnnotationById(id)) return;
+    const current = Array.isArray(this.state.selectedIds) ? [...this.state.selectedIds] : [];
+    const idx = current.indexOf(id);
+    if (idx !== -1) {
+      current.splice(idx, 1);
+    } else {
+      current.push(id);
+    }
+    this.state.selectedIds = current;
+    this.state.selectedId = current.length > 0 ? current[current.length - 1] : null;
+    this.notify("selection");
+  }
+
+  /** V1.5.0 直接设置多选批注 ID 列表 */
+  setSelectedIds(ids) {
+    const existing = new Set(this.state.annotations.map((a) => a.id));
+    const unique = [];
+    const seen = new Set();
+    for (const id of ids || []) {
+      if (id && existing.has(id) && !seen.has(id)) {
+        seen.add(id);
+        unique.push(id);
+      }
+    }
+    this.state.selectedIds = unique;
+    this.state.selectedId = unique.length > 0 ? unique[unique.length - 1] : null;
+    this.notify("selection");
+  }
+
+  /** V1.5.0 批量更新多条批注并单步写入撤销栈（一次 Ctrl+Z 整组撤回） */
+  batchUpdateAnnotations(ids, updaterFn, { recordHistory = true, reason = "annotations" } = {}) {
+    const idSet = new Set(ids || []);
+    if (idSet.size === 0 || typeof updaterFn !== "function") return [];
+
+    const updatedList = [];
+    for (let i = 0; i < this.state.annotations.length; i += 1) {
+      const current = this.state.annotations[i];
+      if (!idSet.has(current.id)) continue;
+
+      const patch = updaterFn(current);
+      if (!patch || typeof patch !== "object") continue;
+
+      const next = {
+        ...current,
+        ...patch,
+        anchor: patch.anchor ? { ...current.anchor, ...patch.anchor } : current.anchor,
+        box: patch.box ? { ...current.box, ...patch.box } : current.box,
+      };
+      if (patch.category && !patch.color && this.state.categories[patch.category]) {
+        next.color = this.state.categories[patch.category].color;
+      }
+      if (typeof next.font_size === "number") {
+        next.font_size = clamp(Math.round(next.font_size), MIN_FONT_SIZE, MAX_FONT_SIZE);
+      }
+      if (typeof next.rotation === "number") {
+        next.rotation = clamp(next.rotation, -8, 8);
+      }
+      this.state.annotations[i] = next;
+      updatedList.push(next);
+    }
+
+    if (updatedList.length === 0) return [];
+    this._flushActivePageFromState();
+    if (recordHistory) {
+      this.commitSnapshot();
+    }
+    this.notify(reason);
+    return updatedList;
+  }
+
+  /** V1.5.0 批量删除多条批注并单步写入撤销栈（一次 Ctrl+Z 整组恢复） */
+  batchDeleteAnnotations(ids) {
+    const idSet = new Set(ids || []);
+    if (idSet.size === 0) return 0;
+    const before = this.state.annotations.length;
+    this.state.annotations = this.state.annotations.filter((item) => !idSet.has(item.id));
+    const removedCount = before - this.state.annotations.length;
+    if (removedCount === 0) return 0;
+
+    this._pruneSelection();
+    this.commitSnapshot();
+    this.notify("annotations");
+    return removedCount;
   }
 
   updateAnnotation(id, patch, { recordHistory = true, reason = "annotations" } = {}) {
@@ -1089,6 +1217,7 @@ class AppStore {
     this.state.layerVisibility[normalized.category] = true;
     this.state.compareOriginal = false;
     this.state.selectedId = normalized.id;
+    this.state.selectedIds = [normalized.id];
     this.commitSnapshot();
     this.notify("annotations");
     return normalized;
@@ -1121,6 +1250,7 @@ class AppStore {
     }
     this.state.compareOriginal = false;
     this.state.selectedId = added[0].id;
+    this.state.selectedIds = [added[0].id];
     this.commitSnapshot();
     this.notify("annotations");
     return added;
@@ -1185,9 +1315,7 @@ class AppStore {
     const idx = this.state.annotations.findIndex((item) => item.id === id);
     if (idx === -1) return false;
     this.state.annotations.splice(idx, 1);
-    if (this.state.selectedId === id) {
-      this.state.selectedId = null;
-    }
+    this._pruneSelection();
     this.commitSnapshot();
     this.notify("annotations");
     return true;
@@ -1198,9 +1326,7 @@ class AppStore {
       normalizeAnnotation(item, this.state.categories)
     );
     this.state.annotations = normalized;
-    if (this.state.selectedId && !this.getAnnotationById(this.state.selectedId)) {
-      this.state.selectedId = null;
-    }
+    this._pruneSelection();
     this.commitSnapshot();
     this.notify("annotations");
   }

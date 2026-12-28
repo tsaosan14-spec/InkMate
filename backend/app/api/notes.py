@@ -53,7 +53,7 @@ _VALID_REQUEST_MODES = {"auto", "gemini", "gemini_deep", "openai", "mock"}
 _MAX_CUSTOM_HINT_LEN = 120
 _MAX_QUESTION_LEN = 300
 _MAX_HISTORY_TURNS = 12
-_API_VERSION = "1.4.0"
+_API_VERSION = "1.5.0"
 
 
 def _extract_usage_dict(annotator: Any) -> dict[str, int | bool]:

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>墨伴 InkMate V1.4.0 — 四色手写批注与复习工作台</title>
+  <title>墨伴 InkMate V1.5.0 — 四色手写批注与复习工作台</title>
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
@@ -333,8 +333,9 @@
           <div class="inline-editor-hint">Ctrl+Enter 保存 · Esc 取消</div>
         </div>
 
-        <!-- V1.4.0 选中批注就地悬浮微工具条 -->
+        <!-- V1.4.0 选中批注就地悬浮微工具条（V1.5.0 扩展多选批量模式） -->
         <div id="floating-ann-bar" class="floating-ann-bar hidden" role="toolbar" aria-label="批注就地快捷工具条">
+          <span id="fab-multi-count" class="fab-multi-count hidden">已选 0 条</span>
           <div class="fab-colors" role="group" aria-label="快速切换四色">
             <button class="fab-color-dot" type="button" data-cat="correction" style="background:#C81E24;" title="红纠错" aria-label="切换为红纠错"></button>
             <button class="fab-color-dot" type="button" data-cat="supplement" style="background:#1D4ED8;" title="蓝补充" aria-label="切换为蓝补充"></button>
@@ -344,8 +345,8 @@
           <span class="fab-sep" aria-hidden="true"></span>
           <button id="fab-font-dec" class="fab-btn" type="button" title="减小字号（-2px）">A-</button>
           <button id="fab-font-inc" class="fab-btn" type="button" title="增大字号（+2px）">A+</button>
-          <span class="fab-sep" aria-hidden="true"></span>
-          <select id="fab-mark-type" class="fab-select" title="切换手绘标记样式" aria-label="切换手绘标记样式">
+          <span class="fab-sep fab-single-only" aria-hidden="true"></span>
+          <select id="fab-mark-type" class="fab-select fab-single-only" title="切换手绘标记样式" aria-label="切换手绘标记样式">
             <option value="circle">圈选</option>
             <option value="underline">下划线</option>
             <option value="wavy">波浪线</option>
@@ -353,9 +354,9 @@
             <option value="bracket">括号</option>
           </select>
           <span class="fab-sep" aria-hidden="true"></span>
-          <button id="fab-followup" class="fab-btn" type="button" title="针对此条追问 AI">追问</button>
-          <button id="fab-speak" class="fab-btn" type="button" title="语音朗读此条批注">朗读</button>
-          <button id="fab-copy" class="fab-btn" type="button" title="复制批注文字">复制</button>
+          <button id="fab-followup" class="fab-btn fab-single-only" type="button" title="针对此条追问 AI">追问</button>
+          <button id="fab-speak" class="fab-btn fab-single-only" type="button" title="语音朗读此条批注">朗读</button>
+          <button id="fab-copy" class="fab-btn fab-single-only" type="button" title="复制批注文字">复制</button>
           <button id="fab-toggle-visible" class="fab-btn" type="button" title="隐藏或显示此条批注">隐藏</button>
           <button id="fab-delete" class="fab-btn is-danger" type="button" title="删除此条批注（可 Ctrl+Z 撤销）">删除</button>
         </div>
@@ -439,6 +440,15 @@
           </div>
         </div>
       </section>
+
+      <!-- V1.5.0 右侧批注面板自由拖宽分隔条 -->
+      <div
+        id="inspector-resizer"
+        class="inspector-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        title="左右拖动调整批注面板宽度"
+      ></div>
 
       <!-- 右侧精简批注编辑面板 -->
       <aside id="inspector-panel" class="inspector-panel" aria-label="批注属性面板">
@@ -533,7 +543,7 @@
               <label for="prop-rotation" class="form-label">手写倾角</label>
               <span id="prop-rotation-val" class="range-val">0°</span>
             </div>
-            <input id="prop-rotation" class="form-range" type="range" min="-6" max="6" step="0.2" value="0" />
+            <input id="prop-rotation" class="form-range" type="range" min="-8" max="8" step="0.2" value="0" />
           </div>
 
           <!-- 单条显隐与删除 -->
@@ -735,10 +745,11 @@
         </section>
         <section class="shortcuts-group" aria-label="批注操纵快捷键">
           <h4 class="shortcuts-group-title">批注操纵</h4>
-          <div class="shortcut-row"><span class="shortcut-desc">就地改字 / 快捷编辑</span><span class="shortcut-keys"><kbd>双击文字</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-desc">所见即所得原地改字</span><span class="shortcut-keys"><kbd>双击文字</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-desc">多选批注（成组拖动/批量改）</span><span class="shortcut-keys"><kbd>Shift</kbd>+<kbd>点击</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-desc">临时跳过磁吸对齐参考线</span><span class="shortcut-keys"><kbd>Alt</kbd>+<kbd>拖动</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">画布右键快捷菜单</span><span class="shortcut-keys"><kbd>右键批注</kbd></span></div>
-          <div class="shortcut-row"><span class="shortcut-desc">微调选中批注位置</span><span class="shortcut-keys"><kbd>↑↓←→</kbd></span></div>
-          <div class="shortcut-row"><span class="shortcut-desc">大步微调位置</span><span class="shortcut-keys"><kbd>Shift</kbd>+<kbd>方向键</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-desc">微调选中批注位置</span><span class="shortcut-keys"><kbd>↑↓←→</kbd> / <kbd>Shift</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">删除选中批注</span><span class="shortcut-keys"><kbd>Del</kbd> / <kbd>Backspace</kbd></span></div>
         </section>
         <section class="shortcuts-group" aria-label="效率技巧快捷键">

@@ -19,6 +19,7 @@ import {
 import {
   AnnotationRenderer,
   buildLocalFullStrokes,
+  getRenderScale,
   rebuildArrowStrokes,
 } from "./renderer.js";
 import {
@@ -114,8 +115,9 @@ const dom = {
   splitCompareHandle: document.getElementById("split-compare-handle"),
   inlineEditorOverlay: document.getElementById("inline-editor-overlay"),
   inlineEditorTextarea: document.getElementById("inline-editor-textarea"),
-  // V1.4.0 选中批注就地悬浮微工具条
+  // V1.4.0 选中批注就地悬浮微工具条（V1.5.0 扩展多选批量模式）
   floatingAnnBar: document.getElementById("floating-ann-bar"),
+  fabMultiCount: document.getElementById("fab-multi-count"),
   fabFontDec: document.getElementById("fab-font-dec"),
   fabFontInc: document.getElementById("fab-font-inc"),
   fabMarkType: document.getElementById("fab-mark-type"),
@@ -153,6 +155,7 @@ const dom = {
   shortcutsModal: document.getElementById("shortcuts-modal"),
   btnCloseShortcuts: document.getElementById("btn-close-shortcuts"),
 
+  inspectorResizer: document.getElementById("inspector-resizer"),
   inspectorPanel: document.getElementById("inspector-panel"),
   totalCountBadge: document.getElementById("total-count-badge"),
   noteMetaInfo: document.getElementById("note-meta-info"),
@@ -415,11 +418,60 @@ let isDraggingSplitBar = false;
 let globalSearchQuery = "";
 let activeTagFilter = ""; // V3.0 跨页考点标签筛选
 let contextMenuTargetId = null;
-// V1.4.0 悬浮微工具条与迷你小地图状态
+// V1.4.0 / V1.5.0 悬浮微工具条、迷你小地图、页卡拖拽排序与布局记忆状态
+const PAGE_DRAG_MIME = "application/x-inkmate-page-index";
+const LAYOUT_PREFS_KEY = "inkmate_layout_prefs";
 let isRendererDragging = false;
 let isDraggingMinimap = false;
 let isMinimapCollapsed = false;
 let stageOverlaySyncRaf = null;
+let draggingPageIndex = null;
+let isResizingInspector = false;
+
+/** V1.5.0 读取本地记住的右侧栏宽度与左侧页栏折叠态 */
+function loadLayoutPrefs() {
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/** V1.5.0 持久化右侧栏宽度与左侧页栏折叠态 */
+function saveLayoutPrefs(patch) {
+  try {
+    const prev = loadLayoutPrefs();
+    window.localStorage.setItem(LAYOUT_PREFS_KEY, JSON.stringify({ ...prev, ...patch }));
+  } catch {
+    // 隐私模式或存储配额受限时静默忽略
+  }
+}
+
+function applyInspectorWidthPx(widthPx) {
+  const clamped = Math.round(clamp(Number(widthPx) || 304, 260, 480));
+  document.documentElement.style.setProperty("--inspector-width", `${clamped}px`);
+  return clamped;
+}
+
+function restoreLayoutPrefs() {
+  const prefs = loadLayoutPrefs();
+  if (typeof prefs.inspectorWidth === "number" && Number.isFinite(prefs.inspectorWidth)) {
+    applyInspectorWidthPx(prefs.inspectorWidth);
+  }
+  if (typeof prefs.pagesCollapsed === "boolean") {
+    dom.pagesSidebar.classList.toggle("is-collapsed", prefs.pagesCollapsed);
+  }
+}
+
+/** 判断当前拖拽是否来自左侧多页缩略图内部排序（避免误弹文件上传遮罩） */
+function isInternalPageDrag(dataTransfer) {
+  if (draggingPageIndex !== null) return true;
+  if (!dataTransfer?.types) return false;
+  return Array.from(dataTransfer.types).includes(PAGE_DRAG_MIME);
+}
 
 const reviewCenter = new ReviewCenterController(dom, {
   onToast: showToast,
@@ -429,9 +481,13 @@ const reviewCenter = new ReviewCenterController(dom, {
 });
 
 const renderer = new AnnotationRenderer(dom.annotationSvg, {
-  onSelect(id) {
+  onSelect(id, opts = {}) {
     commitPendingTextHistory();
-    store.selectAnnotation(id);
+    if (opts?.shiftKey) {
+      store.toggleSelectAnnotation(id);
+    } else {
+      store.selectAnnotation(id);
+    }
   },
   onDragEnd(id, newBox, newStrokes) {
     store.updateAnnotation(
@@ -440,10 +496,29 @@ const renderer = new AnnotationRenderer(dom.annotationSvg, {
       { recordHistory: true, reason: "annotations" }
     );
   },
+  onBatchDragEnd(updates) {
+    if (!Array.isArray(updates) || updates.length === 0) return;
+    const byId = new Map(updates.map((u) => [u.id, u]));
+    store.batchUpdateAnnotations(
+      updates.map((u) => u.id),
+      (ann) => {
+        const hit = byId.get(ann.id);
+        return hit ? { box: hit.box, strokes: hit.strokes } : null;
+      },
+      { recordHistory: true, reason: "annotations" }
+    );
+  },
   onBoxResizeEnd(id, newBox, newStrokes) {
     store.updateAnnotation(
       id,
       { box: newBox, strokes: newStrokes },
+      { recordHistory: true, reason: "annotations" }
+    );
+  },
+  onBoxRotateEnd(id, newRotation) {
+    store.updateAnnotation(
+      id,
+      { rotation: newRotation },
       { recordHistory: true, reason: "annotations" }
     );
   },
@@ -540,31 +615,81 @@ function stopAnalyzeProgress() {
   isAnalyzeProgressActive = false;
 }
 
-// ==================== 内联文字编辑逻辑 ====================
+// ==================== V1.5.0 所见即所得「原地改字」内联编辑逻辑 ====================
+function autoResizeInlineTextarea() {
+  const ta = dom.inlineEditorTextarea;
+  if (!ta) return;
+  ta.style.height = "auto";
+  ta.style.height = `${Math.max(34, ta.scrollHeight + 2)}px`;
+}
+
 function openInlineEditor(id, targetScreenRect) {
   const ann = store.getAnnotationById(id);
-  if (!ann) return;
+  if (!ann || !store.state.image) return;
 
   inlineEditingId = id;
   store.selectAnnotation(id);
+  renderer.setInlineEditingId(id);
+
+  // 优先取真实挂载文字热区 .annotation-box-bg 的屏幕位置，确保所见即所得精准贴合
+  let rect = targetScreenRect;
+  const mountedItems = dom.annotationSvg.querySelectorAll(".annotation-item");
+  for (const el of mountedItems) {
+    if (el.dataset.id === id) {
+      const bgEl = el.querySelector(".annotation-box-bg");
+      const candidate = (bgEl || el).getBoundingClientRect();
+      if (candidate.width > 0 && candidate.height > 0) {
+        rect = candidate;
+      }
+      break;
+    }
+  }
 
   const viewportRect = dom.canvasViewport.getBoundingClientRect();
-  const left = Math.max(
+  const zoom = store.state.zoom || 1;
+  const scale = getRenderScale(store.state.image.width, store.state.image.height);
+  const renderedFontPx = clamp(
+    Math.round((ann.font_size || DEFAULT_FONT_SIZE) * scale * zoom),
     12,
-    Math.min(targetScreenRect.left - viewportRect.left, viewportRect.width - 260)
-  );
-  const top = Math.max(
-    12,
-    Math.min(targetScreenRect.top - viewportRect.top, viewportRect.height - 130)
+    64
   );
 
-  dom.inlineEditorOverlay.style.left = `${left}px`;
-  dom.inlineEditorOverlay.style.top = `${top}px`;
-  dom.inlineEditorOverlay.classList.remove("hidden");
+  const boxWidth = clamp(
+    Math.round((rect?.width || 180) + 14),
+    Math.max(120, renderedFontPx * 5),
+    Math.max(180, viewportRect.width - 24)
+  );
+  const boxHeight = Math.max(36, Math.round((rect?.height || 44) + 6));
+  const left = clamp(
+    Math.round((rect?.left ?? viewportRect.left + 40) - viewportRect.left - 4),
+    8,
+    Math.max(8, viewportRect.width - boxWidth - 8)
+  );
+  const top = clamp(
+    Math.round((rect?.top ?? viewportRect.top + 40) - viewportRect.top - 4),
+    8,
+    Math.max(8, viewportRect.height - boxHeight - 38)
+  );
 
-  dom.inlineEditorTextarea.value = ann.text;
-  dom.inlineEditorTextarea.focus();
-  dom.inlineEditorTextarea.select();
+  const overlay = dom.inlineEditorOverlay;
+  overlay.classList.add("is-wysiwyg");
+  overlay.style.left = `${left}px`;
+  overlay.style.top = `${top}px`;
+  overlay.style.width = `${boxWidth}px`;
+  overlay.style.transformOrigin = "center center";
+  overlay.style.transform = `rotate(${ann.rotation || 0}deg)`;
+  overlay.classList.remove("hidden");
+
+  const ta = dom.inlineEditorTextarea;
+  ta.style.fontFamily = getFontFamilyByPreset(store.state.fontPreset);
+  ta.style.fontSize = `${renderedFontPx}px`;
+  ta.style.color = ann.color;
+  ta.style.borderColor = ann.color;
+  ta.style.minHeight = `${boxHeight}px`;
+  ta.value = ann.text;
+  autoResizeInlineTextarea();
+  ta.focus();
+  ta.select();
   syncFloatingAnnBar();
 }
 
@@ -572,7 +697,13 @@ function closeInlineEditor(saveChanges) {
   if (!inlineEditingId) return;
   const targetId = inlineEditingId;
   inlineEditingId = null;
-  dom.inlineEditorOverlay.classList.add("hidden");
+  renderer.setInlineEditingId(null);
+
+  const overlay = dom.inlineEditorOverlay;
+  overlay.classList.add("hidden");
+  overlay.classList.remove("is-wysiwyg");
+  overlay.style.transform = "";
+  overlay.style.width = "";
 
   if (saveChanges) {
     const ann = store.getAnnotationById(targetId);
@@ -666,15 +797,22 @@ function scheduleStageOverlaySync() {
   });
 }
 
-/** V1.4.0 选中批注就地悬浮微工具条定位与按钮态同步 */
+/** V1.4.0 / V1.5.0 选中批注就地悬浮微工具条定位与单选/多选双模式同步 */
 function syncFloatingAnnBar() {
   const state = store.state;
-  const selected = store.getSelectedAnnotation();
+  const selectedList = store.getSelectedAnnotations();
+  const isMulti = selectedList.length >= 2;
+  const selected = store.getSelectedAnnotation() || selectedList[selectedList.length - 1] || null;
   const bar = dom.floatingAnnBar;
   if (!bar) return;
 
+  const allSelectedLayersHidden =
+    selectedList.length > 0 &&
+    selectedList.every((item) => state.visibleLayers[item.category] === false);
+
   const shouldHide =
     !state.image ||
+    selectedList.length === 0 ||
     !selected ||
     isRendererDragging ||
     Boolean(panDragState?.moved) ||
@@ -682,22 +820,42 @@ function syncFloatingAnnBar() {
     state.compareOriginal ||
     state.clozeMode ||
     state.activeTool !== "select" ||
-    state.visibleLayers[selected.category] === false;
+    allSelectedLayersHidden;
 
   if (shouldHide) {
     bar.classList.add("hidden");
     return;
   }
 
-  // 同步四色圆点高亮、字号界限、标记样式与显隐文案
-  bar.querySelectorAll(".fab-color-dot").forEach((dot) => {
-    dot.classList.toggle("is-active", dot.dataset.cat === selected.category);
-  });
-  dom.fabFontDec.disabled = (selected.font_size || DEFAULT_FONT_SIZE) <= MIN_FONT_SIZE;
-  dom.fabFontInc.disabled = (selected.font_size || DEFAULT_FONT_SIZE) >= MAX_FONT_SIZE;
-  dom.fabMarkType.value = selected.mark_type || "underline";
-  dom.fabToggleVisible.textContent = selected.visible === false ? "显示" : "隐藏";
-  dom.fabToggleVisible.title = selected.visible === false ? "显示此条批注" : "隐藏此条批注";
+  bar.classList.toggle("is-multi-mode", isMulti);
+  dom.fabMultiCount.classList.toggle("hidden", !isMulti);
+  if (isMulti) {
+    dom.fabMultiCount.textContent = `已选 ${selectedList.length} 条`;
+    const uniqueCats = new Set(selectedList.map((a) => a.category));
+    const commonCat = uniqueCats.size === 1 ? selectedList[0].category : null;
+    bar.querySelectorAll(".fab-color-dot").forEach((dot) => {
+      dot.classList.toggle("is-active", Boolean(commonCat) && dot.dataset.cat === commonCat);
+    });
+    dom.fabFontDec.disabled = selectedList.every(
+      (a) => (a.font_size || DEFAULT_FONT_SIZE) <= MIN_FONT_SIZE
+    );
+    dom.fabFontInc.disabled = selectedList.every(
+      (a) => (a.font_size || DEFAULT_FONT_SIZE) >= MAX_FONT_SIZE
+    );
+    const anyVisible = selectedList.some((a) => a.visible !== false);
+    dom.fabToggleVisible.textContent = anyVisible ? "批量隐藏" : "批量显示";
+    dom.fabToggleVisible.title = anyVisible ? "批量隐藏选中批注" : "批量显示选中批注";
+  } else {
+    // 单选模式同步四色圆点高亮、字号界限、标记样式与显隐文案
+    bar.querySelectorAll(".fab-color-dot").forEach((dot) => {
+      dot.classList.toggle("is-active", dot.dataset.cat === selected.category);
+    });
+    dom.fabFontDec.disabled = (selected.font_size || DEFAULT_FONT_SIZE) <= MIN_FONT_SIZE;
+    dom.fabFontInc.disabled = (selected.font_size || DEFAULT_FONT_SIZE) >= MAX_FONT_SIZE;
+    dom.fabMarkType.value = selected.mark_type || "underline";
+    dom.fabToggleVisible.textContent = selected.visible === false ? "显示" : "隐藏";
+    dom.fabToggleVisible.title = selected.visible === false ? "显示此条批注" : "隐藏此条批注";
+  }
 
   const vpRect = dom.canvasViewport.getBoundingClientRect();
   if (vpRect.width <= 0 || vpRect.height <= 0) {
@@ -705,30 +863,58 @@ function syncFloatingAnnBar() {
     return;
   }
 
-  // 优先取真实挂载文字热区/文字组的屏幕包围盒，单条隐藏或尚未重绘时回退到归一化 box 计算
-  let boxRect = null;
-  const mountedItems = dom.annotationSvg.querySelectorAll(".annotation-item");
-  for (const el of mountedItems) {
-    if (el.dataset.id === selected.id) {
+  // 计算选中批注（单条或多选联合）的屏幕文字热区包围盒
+  const selectedIdSet = new Set(selectedList.map((a) => a.id));
+  const mountedById = new Map();
+  dom.annotationSvg.querySelectorAll(".annotation-item").forEach((el) => {
+    if (selectedIdSet.has(el.dataset.id)) {
+      mountedById.set(el.dataset.id, el);
+    }
+  });
+
+  const canvasRect = dom.stageCanvas.getBoundingClientRect();
+  let unionLeft = Infinity;
+  let unionRight = -Infinity;
+  let unionTop = Infinity;
+  let unionBottom = -Infinity;
+
+  for (const item of selectedList) {
+    let rect = null;
+    const el = mountedById.get(item.id);
+    if (el) {
       const textHit =
         el.querySelector(".annotation-box-bg") || el.querySelector(".annotation-text-group");
       const rectCandidate = (textHit || el).getBoundingClientRect();
       if (rectCandidate.width > 0 && rectCandidate.height > 0) {
-        boxRect = rectCandidate;
+        rect = rectCandidate;
       }
-      break;
     }
+    if (!rect) {
+      const box = item.box || { x: 0.5, y: 0.5, w: 0.2, h: 0.08 };
+      rect = {
+        left: canvasRect.left + box.x * canvasRect.width,
+        right: canvasRect.left + (box.x + box.w) * canvasRect.width,
+        top: canvasRect.top + box.y * canvasRect.height,
+        bottom: canvasRect.top + (box.y + box.h) * canvasRect.height,
+      };
+    }
+    unionLeft = Math.min(unionLeft, rect.left);
+    unionRight = Math.max(unionRight, rect.right);
+    unionTop = Math.min(unionTop, rect.top);
+    unionBottom = Math.max(unionBottom, rect.bottom);
   }
-  if (!boxRect) {
-    const canvasRect = dom.stageCanvas.getBoundingClientRect();
-    const box = selected.box || { x: 0.5, y: 0.5, w: 0.2, h: 0.08 };
-    boxRect = {
-      left: canvasRect.left + box.x * canvasRect.width,
-      right: canvasRect.left + (box.x + box.w) * canvasRect.width,
-      top: canvasRect.top + box.y * canvasRect.height,
-      bottom: canvasRect.top + (box.y + box.h) * canvasRect.height,
-    };
+
+  if (!Number.isFinite(unionLeft)) {
+    bar.classList.add("hidden");
+    return;
   }
+
+  const boxRect = {
+    left: unionLeft,
+    right: unionRight,
+    top: unionTop,
+    bottom: unionBottom,
+  };
 
   // 目标批注完全滑出视口时自动隐藏，避免微工具条悬空遮挡
   if (
@@ -749,14 +935,15 @@ function syncFloatingAnnBar() {
   const boxBottomRel = boxRect.bottom - vpRect.top;
   const boxCenterXRel = (boxRect.left + boxRect.right) / 2 - vpRect.left;
 
-  // 智能贴在上方 10px，顶部不足自动翻转到下方，底部避让缩放控制条
-  let top = boxTopRel - barH - 10;
+  // 单选时给顶部旋转小手柄多让出 18px，防止微工具条挡住旋转手柄
+  const topGap = isMulti ? 10 : 28;
+  let top = boxTopRel - barH - topGap;
   if (top < 10) {
     top = boxBottomRel + 10;
   }
   const maxBottomTop = Math.max(10, vpRect.height - barH - 64);
   if (top > maxBottomTop) {
-    top = clamp(boxTopRel - barH - 10, 10, maxBottomTop);
+    top = clamp(boxTopRel - barH - topGap, 10, maxBottomTop);
   }
   const left = clamp(boxCenterXRel - barW / 2, 10, Math.max(10, vpRect.width - barW - 10));
 
@@ -764,25 +951,28 @@ function syncFloatingAnnBar() {
   bar.style.top = `${Math.round(top)}px`;
 }
 
-/** V1.4.0 放大局部右下角迷你导航小地图同步（仅在产生滚动溢出时浮现） */
+/** V1.4.0 / V1.5.0 放大局部右下角迷你导航小地图同步（适应屏幕全览态 100% 彻底隐藏且保留基础类名） */
 function syncMinimap() {
   const minimap = dom.canvasMinimap;
   if (!minimap) return;
+  minimap.classList.add("canvas-minimap");
   const image = store.state.image;
   if (!image || !image.width || !image.height) {
-    minimap.classList.add("hidden");
+    minimap.classList.toggle("hidden", true);
     return;
   }
 
   const sc = dom.stageScroll;
-  const hasOverflow =
-    sc.scrollWidth > sc.clientWidth + 6 || sc.scrollHeight > sc.clientHeight + 6;
-  if (!hasOverflow) {
-    minimap.classList.add("hidden");
+  const maxScrollX = sc.scrollWidth - sc.clientWidth;
+  const maxScrollY = sc.scrollHeight - sc.clientHeight;
+  const isZoomedBeyondFit = store.state.zoom > computeFitZoom() + 0.04;
+  const hasOverflow = maxScrollX > 8 || maxScrollY > 8;
+  const shouldShow = isZoomedBeyondFit && hasOverflow;
+  minimap.classList.toggle("hidden", !shouldShow);
+  if (!shouldShow) {
     return;
   }
 
-  minimap.classList.remove("hidden");
   minimap.classList.toggle("is-collapsed", isMinimapCollapsed);
   dom.btnMinimapToggle.textContent = isMinimapCollapsed ? "+" : "−";
   dom.btnMinimapToggle.title = isMinimapCollapsed ? "展开导航小地图" : "收起导航小地图";
@@ -1560,6 +1750,58 @@ function syncPagesSidebar(state) {
     const card = document.createElement("div");
     card.className = `page-thumb-card${isActive ? " is-active" : ""}`;
     card.dataset.pageId = page.id;
+    card.dataset.pageIndex = String(index);
+    card.draggable = true;
+
+    card.addEventListener("dragstart", (evt) => {
+      draggingPageIndex = index;
+      card.classList.add("is-dragging");
+      if (evt.dataTransfer) {
+        evt.dataTransfer.effectAllowed = "move";
+        evt.dataTransfer.setData(PAGE_DRAG_MIME, String(index));
+      }
+    });
+
+    card.addEventListener("dragover", (evt) => {
+      if (!isInternalPageDrag(evt.dataTransfer)) return;
+      evt.preventDefault();
+      if (evt.dataTransfer) evt.dataTransfer.dropEffect = "move";
+      const rect = card.getBoundingClientRect();
+      const isAfter = evt.clientY > rect.top + rect.height / 2;
+      card.classList.toggle("is-drag-over-before", !isAfter);
+      card.classList.toggle("is-drag-over-after", isAfter);
+    });
+
+    card.addEventListener("dragleave", () => {
+      card.classList.remove("is-drag-over-before", "is-drag-over-after");
+    });
+
+    card.addEventListener("drop", (evt) => {
+      if (!isInternalPageDrag(evt.dataTransfer)) return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      const rawFrom = evt.dataTransfer?.getData(PAGE_DRAG_MIME);
+      const fromIndex = rawFrom !== "" && rawFrom !== undefined ? Number(rawFrom) : draggingPageIndex;
+      const rect = card.getBoundingClientRect();
+      const isAfter = evt.clientY > rect.top + rect.height / 2;
+      card.classList.remove("is-drag-over-before", "is-drag-over-after");
+      draggingPageIndex = null;
+
+      if (!Number.isInteger(fromIndex)) return;
+      const insertSlot = isAfter ? index + 1 : index;
+      const toIndex = fromIndex < insertSlot ? insertSlot - 1 : insertSlot;
+      if (toIndex !== fromIndex) {
+        store.reorderPage(fromIndex, toIndex);
+      }
+    });
+
+    card.addEventListener("dragend", () => {
+      draggingPageIndex = null;
+      card.classList.remove("is-dragging", "is-drag-over-before", "is-drag-over-after");
+      dom.pagesList
+        .querySelectorAll(".is-drag-over-before, .is-drag-over-after, .is-dragging")
+        .forEach((el) => el.classList.remove("is-drag-over-before", "is-drag-over-after", "is-dragging"));
+    });
 
     const imgWrap = document.createElement("div");
     imgWrap.className = "page-thumb-img-wrap";
@@ -2184,7 +2426,9 @@ function syncInspector(state) {
     const isDimmed = ann.visible === false || layerHidden;
 
     const card = document.createElement("div");
-    card.className = `ann-card${state.selectedId === ann.id ? " is-selected" : ""}${isDimmed ? " is-dimmed" : ""}`;
+    const isCardSelected =
+      (state.selectedIds || []).includes(ann.id) || state.selectedId === ann.id;
+    card.className = `ann-card${isCardSelected ? " is-selected" : ""}${isDimmed ? " is-dimmed" : ""}`;
     card.dataset.id = ann.id;
 
     const top = document.createElement("div");
@@ -2234,9 +2478,13 @@ function syncInspector(state) {
     card.addEventListener("mouseleave", () => {
       renderer.setHoveredAnnotation(null);
     });
-    card.addEventListener("click", () => {
+    card.addEventListener("click", (evt) => {
       commitPendingTextHistory();
       store.setActiveTool("select");
+      if (evt.shiftKey) {
+        store.toggleSelectAnnotation(ann.id);
+        return;
+      }
       store.selectAnnotation(ann.id);
       requestAnimationFrame(() => {
         scrollAnnotationIntoView(ann.id);
@@ -2302,7 +2550,7 @@ store.subscribe((state, reason) => {
 
   if (reason === "tool") {
     renderer.syncToolState(state);
-    renderer.updateSelection(state.selectedId);
+    renderer.updateSelection(state.selectedIds);
     syncInspector(state);
     scheduleStageOverlaySync();
     return;
@@ -2332,7 +2580,7 @@ store.subscribe((state, reason) => {
   }
 
   if (state.image && reason === "selection") {
-    renderer.updateSelection(state.selectedId);
+    renderer.updateSelection(state.selectedIds);
   } else if (
     state.image &&
     reason !== "health" &&
@@ -2400,10 +2648,44 @@ function bindEvents() {
     dom.fileInput.value = "";
   });
 
-  // 左侧多页栏：折叠 / 多选添页 / 清空笔记
+  // 左侧多页栏：折叠 / 多选添页 / 清空笔记（折叠态同步写入本地布局记忆）
   dom.btnTogglePages.addEventListener("click", () => {
-    dom.pagesSidebar.classList.toggle("is-collapsed");
+    const collapsed = dom.pagesSidebar.classList.toggle("is-collapsed");
+    saveLayoutPrefs({ pagesCollapsed: collapsed });
+    scheduleStageOverlaySync();
   });
+
+  // V1.5.0 右侧批注面板自由拖宽分隔条（限制 260px ~ 480px 并自动持久化）
+  dom.inspectorResizer.addEventListener("pointerdown", (evt) => {
+    if (evt.button !== 0) return;
+    evt.preventDefault();
+    isResizingInspector = true;
+    dom.inspectorResizer.classList.add("is-dragging");
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+  });
+
+  window.addEventListener("pointermove", (evt) => {
+    if (!isResizingInspector) return;
+    const nextW = applyInspectorWidthPx(window.innerWidth - evt.clientX);
+    dom.inspectorResizer.dataset.pendingWidth = String(nextW);
+    scheduleStageOverlaySync();
+  });
+
+  const endInspectorResize = () => {
+    if (!isResizingInspector) return;
+    isResizingInspector = false;
+    dom.inspectorResizer.classList.remove("is-dragging");
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    const widthNum = Number(dom.inspectorResizer.dataset.pendingWidth);
+    if (Number.isFinite(widthNum) && widthNum >= 260 && widthNum <= 480) {
+      saveLayoutPrefs({ inspectorWidth: widthNum });
+    }
+    scheduleStageOverlaySync();
+  };
+  window.addEventListener("pointerup", endInspectorResize);
+  window.addEventListener("pointercancel", endInspectorResize);
 
   dom.btnAddPages.addEventListener("click", () => dom.inputAddPages.click());
   dom.inputAddPages.addEventListener("change", (evt) => {
@@ -2755,16 +3037,19 @@ function bindEvents() {
     }
   });
 
-  // 全画布拖拽上传图片（支持一次拖入多页）
+  // 全画布拖拽上传图片（严格隔离左侧页卡内部拖拽排序，绝不误弹上传遮罩）
   dom.canvasViewport.addEventListener("dragenter", (evt) => {
+    if (isInternalPageDrag(evt.dataTransfer)) return;
     evt.preventDefault();
     dragFileCounter += 1;
     dom.dragOverlay.classList.remove("hidden");
   });
   dom.canvasViewport.addEventListener("dragover", (evt) => {
+    if (isInternalPageDrag(evt.dataTransfer)) return;
     evt.preventDefault();
   });
   dom.canvasViewport.addEventListener("dragleave", (evt) => {
+    if (isInternalPageDrag(evt.dataTransfer)) return;
     evt.preventDefault();
     dragFileCounter = Math.max(0, dragFileCounter - 1);
     if (dragFileCounter === 0) {
@@ -2772,6 +3057,7 @@ function bindEvents() {
     }
   });
   dom.canvasViewport.addEventListener("drop", (evt) => {
+    if (isInternalPageDrag(evt.dataTransfer)) return;
     evt.preventDefault();
     dragFileCounter = 0;
     dom.dragOverlay.classList.add("hidden");
@@ -2891,6 +3177,7 @@ function bindEvents() {
       evt.target.closest(".annotation-anchor-box") ||
       evt.target.closest(".anchor-handle") ||
       evt.target.closest(".box-resize-handle") ||
+      evt.target.closest(".box-rotate-handle") ||
       evt.target.closest(".cloze-mask-group") ||
       evt.target.closest(".split-compare-bar") ||
       evt.target.closest(".split-compare-handle") ||
@@ -2921,7 +3208,7 @@ function bindEvents() {
     scheduleStageOverlaySync();
   });
 
-  // V1.4.0 选中批注就地悬浮微工具条事件绑定（完全阻断画布平移与双击穿透）
+  // V1.4.0 / V1.5.0 选中批注就地悬浮微工具条事件绑定（支持单选与多选批量单步撤回）
   dom.floatingAnnBar.addEventListener("pointerdown", (evt) => {
     evt.stopPropagation();
   });
@@ -2931,12 +3218,30 @@ function bindEvents() {
   dom.floatingAnnBar.addEventListener("click", async (evt) => {
     const colorDot = evt.target.closest(".fab-color-dot");
     if (!colorDot) return;
-    const selected = store.getSelectedAnnotation();
-    if (!selected) return;
+    const selectedList = store.getSelectedAnnotations();
+    if (selectedList.length === 0) return;
     const nextCategory = colorDot.dataset.cat;
-    if (!nextCategory || nextCategory === selected.category) return;
+    if (!nextCategory) return;
     commitPendingTextHistory();
     const catMeta = store.state.categories[nextCategory];
+
+    if (selectedList.length >= 2) {
+      const updatedList = store.batchUpdateAnnotations(
+        selectedList.map((a) => a.id),
+        (ann) =>
+          ann.category === nextCategory
+            ? null
+            : { category: nextCategory, color: catMeta ? catMeta.color : ann.color },
+        { recordHistory: true }
+      );
+      if (updatedList.length > 0) {
+        await Promise.all(updatedList.map((u) => refreshStrokesForAnnotation(u, false)));
+      }
+      return;
+    }
+
+    const selected = selectedList[0];
+    if (nextCategory === selected.category) return;
     const updated = store.updateAnnotation(
       selected.id,
       { category: nextCategory, color: catMeta ? catMeta.color : selected.color },
@@ -2948,18 +3253,42 @@ function bindEvents() {
   });
 
   dom.fabFontDec.addEventListener("click", () => {
-    const selected = store.getSelectedAnnotation();
-    if (!selected) return;
+    const selectedList = store.getSelectedAnnotations();
+    if (selectedList.length === 0) return;
     commitPendingTextHistory();
+    if (selectedList.length >= 2) {
+      store.batchUpdateAnnotations(
+        selectedList.map((a) => a.id),
+        (ann) => {
+          const nextSize = clamp((ann.font_size || DEFAULT_FONT_SIZE) - 2, MIN_FONT_SIZE, MAX_FONT_SIZE);
+          return nextSize === ann.font_size ? null : { font_size: nextSize };
+        },
+        { recordHistory: true }
+      );
+      return;
+    }
+    const selected = selectedList[0];
     const nextSize = clamp((selected.font_size || DEFAULT_FONT_SIZE) - 2, MIN_FONT_SIZE, MAX_FONT_SIZE);
     if (nextSize === selected.font_size) return;
     store.updateAnnotation(selected.id, { font_size: nextSize }, { recordHistory: true });
   });
 
   dom.fabFontInc.addEventListener("click", () => {
-    const selected = store.getSelectedAnnotation();
-    if (!selected) return;
+    const selectedList = store.getSelectedAnnotations();
+    if (selectedList.length === 0) return;
     commitPendingTextHistory();
+    if (selectedList.length >= 2) {
+      store.batchUpdateAnnotations(
+        selectedList.map((a) => a.id),
+        (ann) => {
+          const nextSize = clamp((ann.font_size || DEFAULT_FONT_SIZE) + 2, MIN_FONT_SIZE, MAX_FONT_SIZE);
+          return nextSize === ann.font_size ? null : { font_size: nextSize };
+        },
+        { recordHistory: true }
+      );
+      return;
+    }
+    const selected = selectedList[0];
     const nextSize = clamp((selected.font_size || DEFAULT_FONT_SIZE) + 2, MIN_FONT_SIZE, MAX_FONT_SIZE);
     if (nextSize === selected.font_size) return;
     store.updateAnnotation(selected.id, { font_size: nextSize }, { recordHistory: true });
@@ -3010,9 +3339,20 @@ function bindEvents() {
   });
 
   dom.fabToggleVisible.addEventListener("click", () => {
-    const selected = store.getSelectedAnnotation();
-    if (!selected) return;
+    const selectedList = store.getSelectedAnnotations();
+    if (selectedList.length === 0) return;
     commitPendingTextHistory();
+    if (selectedList.length >= 2) {
+      const anyVisible = selectedList.some((a) => a.visible !== false);
+      const nextVisible = !anyVisible;
+      store.batchUpdateAnnotations(
+        selectedList.map((a) => a.id),
+        (ann) => (Boolean(ann.visible !== false) === nextVisible ? null : { visible: nextVisible }),
+        { recordHistory: true }
+      );
+      return;
+    }
+    const selected = selectedList[0];
     store.updateAnnotation(
       selected.id,
       { visible: selected.visible === false },
@@ -3021,10 +3361,17 @@ function bindEvents() {
   });
 
   dom.fabDelete.addEventListener("click", () => {
-    const selected = store.getSelectedAnnotation();
-    if (!selected) return;
+    const selectedList = store.getSelectedAnnotations();
+    if (selectedList.length === 0) return;
     commitPendingTextHistory();
-    store.deleteAnnotation(selected.id);
+    if (selectedList.length >= 2) {
+      const count = store.batchDeleteAnnotations(selectedList.map((a) => a.id));
+      if (count > 0) {
+        showToast(`已批量删除 ${count} 条批注（可按 Ctrl+Z 一次性撤销）`, "info");
+      }
+      return;
+    }
+    store.deleteAnnotation(selectedList[0].id);
     showToast("已删除该条批注（可按 Ctrl+Z 撤销）", "info");
   });
 
@@ -3201,7 +3548,10 @@ function bindEvents() {
   window.addEventListener("pointerup", finishCanvasPan);
   window.addEventListener("pointercancel", finishCanvasPan);
 
-  // 双击内联编辑框事件
+  // 双击原地内联编辑框事件（实时自适应增高）
+  dom.inlineEditorTextarea.addEventListener("input", () => {
+    autoResizeInlineTextarea();
+  });
   dom.inlineEditorTextarea.addEventListener("keydown", (evt) => {
     if ((evt.ctrlKey || evt.metaKey) && evt.key === "Enter") {
       evt.preventDefault();
@@ -3541,15 +3891,15 @@ function bindEvents() {
     }
 
     if (
-      store.state.selectedId &&
+      (store.state.selectedIds.length > 0 || store.state.selectedId) &&
       (evt.key === "ArrowUp" ||
         evt.key === "ArrowDown" ||
         evt.key === "ArrowLeft" ||
         evt.key === "ArrowRight")
     ) {
       evt.preventDefault();
-      const selected = store.getSelectedAnnotation();
-      if (!selected) return;
+      const selectedList = store.getSelectedAnnotations();
+      if (selectedList.length === 0) return;
 
       const step = evt.shiftKey ? 0.015 : 0.004;
       let dx = 0;
@@ -3559,40 +3909,67 @@ function bindEvents() {
       if (evt.key === "ArrowUp") dy = -step;
       if (evt.key === "ArrowDown") dy = step;
 
-      const nextBox = {
-        ...selected.box,
-        x: clamp(selected.box.x + dx, 0.01, Math.max(0.01, 0.99 - selected.box.w)),
-        y: clamp(selected.box.y + dy, 0.01, Math.max(0.01, 0.99 - selected.box.h)),
-      };
-      const nextStrokes = rebuildArrowStrokes(
-        selected.strokes,
-        nextBox,
-        selected.anchor,
-        selected.id
-      );
-      store.updateAnnotation(
-        selected.id,
-        { box: nextBox, strokes: nextStrokes },
-        { recordHistory: false }
-      );
+      if (selectedList.length >= 2) {
+        store.batchUpdateAnnotations(
+          selectedList.map((a) => a.id),
+          (ann) => {
+            const nextBox = {
+              ...ann.box,
+              x: clamp(ann.box.x + dx, 0.01, Math.max(0.01, 0.99 - ann.box.w)),
+              y: clamp(ann.box.y + dy, 0.01, Math.max(0.01, 0.99 - ann.box.h)),
+            };
+            const nextStrokes = rebuildArrowStrokes(ann.strokes, nextBox, ann.anchor, ann.id);
+            return { box: nextBox, strokes: nextStrokes };
+          },
+          { recordHistory: false }
+        );
+      } else {
+        const selected = selectedList[0];
+        const nextBox = {
+          ...selected.box,
+          x: clamp(selected.box.x + dx, 0.01, Math.max(0.01, 0.99 - selected.box.w)),
+          y: clamp(selected.box.y + dy, 0.01, Math.max(0.01, 0.99 - selected.box.h)),
+        };
+        const nextStrokes = rebuildArrowStrokes(
+          selected.strokes,
+          nextBox,
+          selected.anchor,
+          selected.id
+        );
+        store.updateAnnotation(
+          selected.id,
+          { box: nextBox, strokes: nextStrokes },
+          { recordHistory: false }
+        );
+      }
       nudgeDirty = true;
       if (nudgeCommitTimer) clearTimeout(nudgeCommitTimer);
       nudgeCommitTimer = setTimeout(commitPendingNudgeHistory, 350);
       return;
     }
 
-    if ((evt.key === "Delete" || evt.key === "Backspace") && store.state.selectedId) {
+    if (
+      (evt.key === "Delete" || evt.key === "Backspace") &&
+      (store.state.selectedIds.length > 0 || store.state.selectedId)
+    ) {
       evt.preventDefault();
       commitPendingNudgeHistory();
-      store.deleteAnnotation(store.state.selectedId);
-      showToast("已删除选中批注（可按 Ctrl+Z 撤销）", "info");
+      if (store.state.selectedIds.length >= 2) {
+        const count = store.batchDeleteAnnotations(store.state.selectedIds);
+        if (count > 0) {
+          showToast(`已批量删除 ${count} 条批注（可按 Ctrl+Z 一次性撤销）`, "info");
+        }
+      } else {
+        store.deleteAnnotation(store.state.selectedId || store.state.selectedIds[0]);
+        showToast("已删除选中批注（可按 Ctrl+Z 撤销）", "info");
+      }
       return;
     }
 
     if (evt.key === "Escape") {
       if (store.state.activeTool !== "select") {
         store.setActiveTool("select");
-      } else if (store.state.selectedId) {
+      } else if (store.state.selectedId || store.state.selectedIds.length > 0) {
         store.selectAnnotation(null);
       }
     }
@@ -3613,8 +3990,9 @@ function bindEvents() {
   });
 }
 
-// ==================== 初始化启动（健康检查 + IndexedDB 无感恢复） ====================
+// ==================== 初始化启动（布局记忆恢复 + 健康检查 + IndexedDB 无感恢复） ====================
 async function init() {
+  restoreLayoutPrefs();
   document.documentElement.style.setProperty(
     "--font-handwriting",
     getFontFamilyByPreset(store.state.fontPreset)

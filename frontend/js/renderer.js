@@ -771,6 +771,8 @@ export class AnnotationRenderer {
     this.drawColor = "#C81E24";
     this.isPanning = false;
     this.lastState = null;
+    this.selectedIds = new Set(); // V1.5.0 当前选中 ID 集合（兼容单选与多选）
+    this.editingInlineId = null; // V1.5.0 原地改字防重影标记
 
     // 单一互斥交互状态机（同时仅存在一种活跃操作）
     this.interaction = null;
@@ -833,9 +835,11 @@ export class AnnotationRenderer {
     }
   }
 
-  /** 强制取消并清理所有临时交互节点与脉冲光环，防止状态或预览框残留 */
+  /** 强制取消并清理所有临时交互节点、对齐参考线、旋转气泡与脉冲光环 */
   cancelActiveInteraction() {
     this._clearPulseRings();
+    this._clearAlignGuides();
+    this._clearRotateBadge();
     if (!this.interaction) return;
     if (this.interaction.tempEl && this.interaction.tempEl.parentNode) {
       this.interaction.tempEl.remove();
@@ -845,6 +849,172 @@ export class AnnotationRenderer {
     if (wasDragging && this.callbacks.onInteractionActiveChange) {
       this.callbacks.onInteractionActiveChange(false);
     }
+  }
+
+  /** V1.5.0 原地改字期间临时隐藏对应 SVG <text> 防止重影 */
+  setInlineEditingId(id) {
+    this.editingInlineId = id || null;
+    const items = this.svg.querySelectorAll(".annotation-item");
+    for (const itemEl of items) {
+      const isEditing = Boolean(this.editingInlineId) && itemEl.getAttribute("data-id") === this.editingInlineId;
+      itemEl.classList.toggle("is-inline-editing", isEditing);
+    }
+  }
+
+  /** V1.5.0 清理智能磁吸对齐参考线 */
+  _clearAlignGuides() {
+    const overlay = this.svg.querySelector('g[data-overlay="interaction"]');
+    if (overlay) {
+      overlay.querySelectorAll(".align-guide-line").forEach((el) => el.remove());
+    }
+  }
+
+  /** V1.5.0 清理旋转角度提示气泡 */
+  _clearRotateBadge() {
+    const overlay = this.svg.querySelector('g[data-overlay="interaction"]');
+    if (overlay) {
+      overlay.querySelectorAll(".rotate-angle-badge").forEach((el) => el.remove());
+    }
+  }
+
+  /** V1.5.0 旋转拖动时在交互层渲染清爽实时角度气泡 */
+  _renderRotateBadge(cx, topY, deg, scale) {
+    this._clearRotateBadge();
+    const layers = this._ensureLayers();
+    const badgeW = Math.max(46, 52 * scale);
+    const badgeH = Math.max(20, 22 * scale);
+    const fontSize = Math.round(Math.max(11, 12 * scale));
+    const bx = clamp(cx - badgeW / 2, 6, Math.max(6, this.width - badgeW - 6));
+    const by = clamp(topY - badgeH - 10 * scale, 6, Math.max(6, this.height - badgeH - 6));
+
+    const g = createSvgEl("g", { class: "rotate-angle-badge" });
+    const bg = createSvgEl("rect", {
+      class: "rotate-angle-badge-bg",
+      x: bx.toFixed(2),
+      y: by.toFixed(2),
+      width: badgeW.toFixed(2),
+      height: badgeH.toFixed(2),
+      rx: (badgeH / 2).toFixed(2),
+      ry: (badgeH / 2).toFixed(2),
+    });
+    const txt = createSvgEl("text", {
+      class: "rotate-angle-badge-text",
+      x: (bx + badgeW / 2).toFixed(2),
+      y: (by + badgeH / 2 + fontSize * 0.35).toFixed(2),
+      "font-size": String(fontSize),
+    });
+    txt.textContent = deg === 0 ? "0°" : `${deg > 0 ? "+" : ""}${deg.toFixed(1)}°`;
+    g.appendChild(bg);
+    g.appendChild(txt);
+    layers._overlay.appendChild(g);
+  }
+
+  /** V1.5.0 计算单条拖动时的磁吸对齐位置并渲染纤细青灰虚线参考线（Alt 键可临时跳过） */
+  _applySnapAndRenderGuides(ds, rawX, rawY, altKey) {
+    this._clearAlignGuides();
+    if (altKey || !this.lastState) {
+      return { x: rawX, y: rawY };
+    }
+
+    const SNAP_THRESHOLD = 0.008;
+    const boxW = ds.visualNormW || ds.originBox.w;
+    const boxH = ds.visualNormH || ds.originBox.h;
+    const myXs = [
+      { value: rawX, offset: 0 },
+      { value: rawX + boxW / 2, offset: boxW / 2 },
+      { value: rawX + boxW, offset: boxW },
+    ];
+    const myYs = [
+      { value: rawY, offset: 0 },
+      { value: rawY + boxH / 2, offset: boxH / 2 },
+      { value: rawY + boxH, offset: boxH },
+    ];
+
+    let bestDx = Infinity;
+    let snappedX = rawX;
+    let guideX = null;
+
+    let bestDy = Infinity;
+    let snappedY = rawY;
+    let guideY = null;
+
+    const visibleLayers = this.lastState.visibleLayers || {};
+    const anns = this.lastState.annotations || [];
+
+    for (const other of anns) {
+      if (!other || other.id === ds.id) continue;
+      if (other.visible === false || visibleLayers[other.category] === false) continue;
+
+      const otherLayout = layoutWrappedText(other, this.width, this.height, this.fontFamily);
+      const ox = other.box.x;
+      const oy = other.box.y;
+      const ow = otherLayout.boxW / this.width;
+      const oh = otherLayout.boxH / this.height;
+
+      const otherXs = [ox, ox + ow / 2, ox + ow];
+      for (const mx of myXs) {
+        for (const tx of otherXs) {
+          const diff = Math.abs(mx.value - tx);
+          if (diff <= SNAP_THRESHOLD && diff < bestDx) {
+            bestDx = diff;
+            snappedX = clamp(tx - mx.offset, 0.01, Math.max(0.01, 0.99 - ds.originBox.w));
+            guideX = {
+              x: tx,
+              y1: Math.min(rawY, oy) - 0.02,
+              y2: Math.max(rawY + boxH, oy + oh) + 0.02,
+            };
+          }
+        }
+      }
+
+      const otherYs = [oy, oy + oh / 2, oy + oh];
+      for (const my of myYs) {
+        for (const ty of otherYs) {
+          const diff = Math.abs(my.value - ty);
+          if (diff <= SNAP_THRESHOLD && diff < bestDy) {
+            bestDy = diff;
+            snappedY = clamp(ty - my.offset, 0.01, Math.max(0.01, 0.99 - ds.originBox.h));
+            guideY = {
+              y: ty,
+              x1: Math.min(rawX, ox) - 0.02,
+              x2: Math.max(rawX + boxW, ox + ow) + 0.02,
+            };
+          }
+        }
+      }
+    }
+
+    if (guideX || guideY) {
+      const layers = this._ensureLayers();
+      const dash = `${(5 * ds.scale).toFixed(1)} ${(4 * ds.scale).toFixed(1)}`;
+      const strokeW = Math.max(1.1, 1.3 * ds.scale).toFixed(2);
+      if (guideX) {
+        const line = createSvgEl("line", {
+          class: "align-guide-line",
+          x1: (guideX.x * this.width).toFixed(2),
+          y1: (clamp(guideX.y1, 0.005, 0.995) * this.height).toFixed(2),
+          x2: (guideX.x * this.width).toFixed(2),
+          y2: (clamp(guideX.y2, 0.005, 0.995) * this.height).toFixed(2),
+          "stroke-width": strokeW,
+          "stroke-dasharray": dash,
+        });
+        layers._overlay.appendChild(line);
+      }
+      if (guideY) {
+        const line = createSvgEl("line", {
+          class: "align-guide-line",
+          x1: (clamp(guideY.x1, 0.005, 0.995) * this.width).toFixed(2),
+          y1: (guideY.y * this.height).toFixed(2),
+          x2: (clamp(guideY.x2, 0.005, 0.995) * this.width).toFixed(2),
+          y2: (guideY.y * this.height).toFixed(2),
+          "stroke-width": strokeW,
+          "stroke-dasharray": dash,
+        });
+        layers._overlay.appendChild(line);
+      }
+    }
+
+    return { x: snappedX, y: snappedY };
   }
 
   /** 清理所有呼吸脉冲定位光环与计时器，防止 DOM 泄漏 */
@@ -975,6 +1145,15 @@ export class AnnotationRenderer {
       if (fhEl) targetLayer.appendChild(fhEl);
     }
 
+    const selIds =
+      Array.isArray(state.selectedIds) && state.selectedIds.length > 0
+        ? state.selectedIds
+        : state.selectedId
+          ? [state.selectedId]
+          : [];
+    this.selectedIds = new Set(selIds);
+    const isMulti = this.selectedIds.size >= 2;
+
     // 2. 绘制四色结构化批注（挖空模式下对未揭晓项覆盖磨砂暖纸遮罩并隐藏答案防剧透）
     for (const ann of state.annotations) {
       const targetLayer = layers[ann.category] || layers.supplement;
@@ -982,13 +1161,13 @@ export class AnnotationRenderer {
         const maskEl = this._buildClozeMaskGroup(ann, scale, state.categories);
         targetLayer.appendChild(maskEl);
       } else {
-        const itemGroup = this._buildAnnotationGroup(
-          ann,
-          !this.clozeMode && state.selectedId === ann.id,
-          scale
-        );
+        const isSelected = !this.clozeMode && this.selectedIds.has(ann.id);
+        const itemGroup = this._buildAnnotationGroup(ann, isSelected, isMulti, scale);
         if (this.clozeMode) {
           itemGroup.classList.add("is-cloze-revealed");
+        }
+        if (this.editingInlineId && ann.id === this.editingInlineId) {
+          itemGroup.classList.add("is-inline-editing");
         }
         targetLayer.appendChild(itemGroup);
       }
@@ -1089,15 +1268,26 @@ export class AnnotationRenderer {
   }
 
   /**
-   * 仅更新选中态高亮，不重建 SVG DOM 节点
-   * 避免按住未选中批注直接拖拽或双击时因节点销毁导致句柄游离或双击丢失
+   * 仅更新单选或多选态高亮，不重建 SVG DOM 节点
+   * 兼容传入单个 selectedId 字符串或 selectedIds 数组
    */
-  updateSelection(selectedId) {
+  updateSelection(selectedIdsOrId) {
+    const selList = Array.isArray(selectedIdsOrId)
+      ? selectedIdsOrId.filter(Boolean)
+      : selectedIdsOrId
+        ? [selectedIdsOrId]
+        : [];
+    const selSet = new Set(selList);
+    this.selectedIds = selSet;
+    const isMulti = selSet.size >= 2;
+
     const scale = getRenderScale(this.width, this.height);
     const items = this.svg.querySelectorAll(".annotation-item");
     for (const itemEl of items) {
-      const isSelected = Boolean(selectedId) && itemEl.getAttribute("data-id") === selectedId;
+      const id = itemEl.getAttribute("data-id");
+      const isSelected = Boolean(id) && selSet.has(id);
       itemEl.classList.toggle("is-selected", isSelected);
+      itemEl.classList.toggle("is-multi-selected", isSelected && isMulti);
       const bgRect = itemEl.querySelector(".annotation-box-bg");
       if (!bgRect) continue;
       if (isSelected) {
@@ -1213,13 +1403,31 @@ export class AnnotationRenderer {
       resizeHandle.setAttribute("ry", (handleW / 2).toFixed(2));
     }
 
+    // V1.5.0 顶部中央磁吸旋转短竖线与圆形旋转手柄几何同步
+    const stemLen = Math.max(15, 18 * scale);
+    const rotateCx = layout.boxX + layout.boxW / 2;
+    const rotateCy = layout.boxY - stemLen;
+    const rotateStem = textGroupEl.querySelector(".box-rotate-stem");
+    if (rotateStem) {
+      rotateStem.setAttribute("x1", rotateCx.toFixed(2));
+      rotateStem.setAttribute("y1", layout.boxY.toFixed(2));
+      rotateStem.setAttribute("x2", rotateCx.toFixed(2));
+      rotateStem.setAttribute("y2", rotateCy.toFixed(2));
+    }
+    const rotateHandle = textGroupEl.querySelector(".box-rotate-handle");
+    if (rotateHandle) {
+      rotateHandle.setAttribute("cx", rotateCx.toFixed(2));
+      rotateHandle.setAttribute("cy", rotateCy.toFixed(2));
+      rotateHandle.setAttribute("r", Math.max(5.0, 5.6 * scale).toFixed(2));
+    }
+
     return layout;
   }
 
   /** 构建单条批注对应的 SVG <g> 节点 */
-  _buildAnnotationGroup(ann, isSelected, scale) {
+  _buildAnnotationGroup(ann, isSelected, isMulti, scale) {
     const group = createSvgEl("g", {
-      class: `annotation-item${isSelected ? " is-selected" : ""}${ann.visible === false ? " is-hidden-item" : ""}`,
+      class: `annotation-item${isSelected ? " is-selected" : ""}${isSelected && isMulti ? " is-multi-selected" : ""}${ann.visible === false ? " is-hidden-item" : ""}`,
       "data-id": ann.id,
       "data-category": ann.category,
       "data-color": ann.color,
@@ -1275,7 +1483,7 @@ export class AnnotationRenderer {
     });
     textGroup.appendChild(textEl);
 
-    // V2.1 文字框右侧宽度拉伸柄（仅选中态由 CSS 显示，cursor: ew-resize）
+    // V2.1 文字框右侧宽度拉伸柄（仅单选态由 CSS 显示，cursor: ew-resize）
     const boxResizeHandle = createSvgEl("rect", {
       class: "box-resize-handle",
       fill: ann.color,
@@ -1283,6 +1491,21 @@ export class AnnotationRenderer {
       "stroke-width": Math.max(1.2, 1.4 * scale).toFixed(2),
     });
     textGroup.appendChild(boxResizeHandle);
+
+    // V1.5.0 文字框正上方磁吸旋转短竖线与圆形旋转手柄（仅单选态由 CSS 显示）
+    const boxRotateStem = createSvgEl("line", {
+      class: "box-rotate-stem",
+      stroke: ann.color,
+      "stroke-width": Math.max(1.3, 1.5 * scale).toFixed(2),
+    });
+    textGroup.appendChild(boxRotateStem);
+
+    const boxRotateHandle = createSvgEl("circle", {
+      class: "box-rotate-handle",
+      stroke: ann.color,
+      "stroke-width": Math.max(1.6, 1.8 * scale).toFixed(2),
+    });
+    textGroup.appendChild(boxRotateHandle);
 
     this._syncTextGroupLayout(textGroup, ann, scale);
     group.appendChild(textGroup);
@@ -1296,13 +1519,22 @@ export class AnnotationRenderer {
       group.classList.remove("is-hovered");
     });
 
-    // 仅在选择模式下响应批注选中与拖拽（挖空自测模式下点击已揭晓项可重新盖回）
+    // 仅在选择模式下响应批注选中（多选点击子元素时由子元素自行决定是否保持多选组）
     group.addEventListener("pointerdown", (evt) => {
       if (this.isPanning || this.activeTool !== "select") return;
       evt.stopPropagation();
       if (this.clozeMode) return;
+      if (evt.shiftKey) {
+        if (this.callbacks.onSelect) {
+          this.callbacks.onSelect(ann.id, { shiftKey: true });
+        }
+        return;
+      }
+      if (this.selectedIds.size >= 2 && this.selectedIds.has(ann.id)) {
+        return;
+      }
       if (this.callbacks.onSelect) {
-        this.callbacks.onSelect(ann.id);
+        this.callbacks.onSelect(ann.id, { shiftKey: false });
       }
     });
 
@@ -1418,18 +1650,104 @@ export class AnnotationRenderer {
       };
     });
 
-    // 仅在文字块上按住可拖拽移动位置（挖空自测模式下锁定防误拖）
-    textGroup.addEventListener("pointerdown", (evt) => {
+    // V1.5.0 按住顶部旋转小手柄：围绕文字框中心实时旋转（-8° ~ +8°，|deg|<=0.7° 磁吸回正 0°）
+    boxRotateHandle.addEventListener("pointerdown", (evt) => {
       if (evt.button !== 0 || this.isPanning || this.activeTool !== "select" || this.clozeMode) {
         return;
       }
       evt.stopPropagation();
       if (this.callbacks.onSelect) {
-        this.callbacks.onSelect(ann.id);
+        this.callbacks.onSelect(ann.id, { shiftKey: false });
       }
 
       const mounted = this._findMountedItemElements(ann.id);
       const startSvgPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+      const layout = layoutWrappedText(ann, this.width, this.height, this.fontFamily);
+      const startAngle = Math.atan2(startSvgPt.y - layout.cy, startSvgPt.x - layout.cx);
+
+      this.interaction = {
+        mode: "rotate-box",
+        id: ann.id,
+        annSnapshot: {
+          ...ann,
+          box: { ...ann.box },
+          anchor: { ...ann.anchor },
+        },
+        startClientX: evt.clientX,
+        startClientY: evt.clientY,
+        startSvgPt,
+        centerX: layout.cx,
+        centerY: layout.cy,
+        badgeTopY: layout.boxY - Math.max(15, 18 * scale),
+        startAngle,
+        originRotation: ann.rotation || 0,
+        currentRotation: ann.rotation || 0,
+        moved: false,
+        textGroupEl: mounted?.textGroupEl || textGroup,
+        scale,
+      };
+    });
+
+    // 仅在文字块上按住可拖拽移动位置（支持 Shift 多选及已多选成组平滑平移）
+    textGroup.addEventListener("pointerdown", (evt) => {
+      if (evt.button !== 0 || this.isPanning || this.activeTool !== "select" || this.clozeMode) {
+        return;
+      }
+      evt.stopPropagation();
+
+      if (evt.shiftKey) {
+        if (this.callbacks.onSelect) {
+          this.callbacks.onSelect(ann.id, { shiftKey: true });
+        }
+        return;
+      }
+
+      const startSvgPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
+
+      // 多选态下按住组内任意批注：保留多选集合并启动整组同步拖拽
+      if (this.selectedIds.size >= 2 && this.selectedIds.has(ann.id) && this.lastState) {
+        const items = [];
+        for (const candidate of this.lastState.annotations || []) {
+          if (!this.selectedIds.has(candidate.id)) continue;
+          const mounted = this._findMountedItemElements(candidate.id);
+          if (!mounted?.textGroupEl) continue;
+          items.push({
+            id: candidate.id,
+            annSnapshot: {
+              ...candidate,
+              box: { ...candidate.box },
+              anchor: { ...candidate.anchor },
+              strokes: candidate.strokes,
+            },
+            originBox: { ...candidate.box },
+            currentBox: { ...candidate.box },
+            currentStrokes: candidate.strokes,
+            originLayout: layoutWrappedText(candidate, this.width, this.height, this.fontFamily),
+            textGroupEl: mounted.textGroupEl,
+            strokesGroupEl: mounted.strokesGroupEl,
+          });
+        }
+        if (items.length >= 2) {
+          this.interaction = {
+            mode: "batch-move-box",
+            id: ann.id,
+            items,
+            startClientX: evt.clientX,
+            startClientY: evt.clientY,
+            startSvgPt,
+            moved: false,
+            scale,
+          };
+          return;
+        }
+      }
+
+      if (this.callbacks.onSelect) {
+        this.callbacks.onSelect(ann.id, { shiftKey: false });
+      }
+
+      const mounted = this._findMountedItemElements(ann.id);
+      const originLayout = layoutWrappedText(ann, this.width, this.height, this.fontFamily);
       this.interaction = {
         mode: "move-box",
         id: ann.id,
@@ -1445,6 +1763,9 @@ export class AnnotationRenderer {
         originBox: { ...ann.box },
         currentBox: { ...ann.box },
         currentStrokes: ann.strokes,
+        originLayout,
+        visualNormW: originLayout.boxW / this.width,
+        visualNormH: originLayout.boxH / this.height,
         moved: false,
         groupEl: mounted?.groupEl || group,
         strokesGroupEl: mounted?.strokesGroupEl || strokesGroup,
@@ -1459,19 +1780,19 @@ export class AnnotationRenderer {
       evt.preventDefault();
       evt.stopPropagation();
       if (this.callbacks.onSelect) {
-        this.callbacks.onSelect(ann.id);
+        this.callbacks.onSelect(ann.id, { shiftKey: false });
       }
       if (this.callbacks.onContextMenu) {
         this.callbacks.onContextMenu(ann.id, evt.clientX, evt.clientY);
       }
     });
 
-    // 双击文字块进入原位快速编辑（仅选择模式且非挖空自测）
+    // 双击文字块进入原位所见即所得快速编辑（仅选择模式且非挖空自测）
     textGroup.addEventListener("dblclick", (evt) => {
       if (this.isPanning || this.activeTool !== "select" || this.clozeMode) return;
       evt.stopPropagation();
       if (this.callbacks.onDoubleClick) {
-        const rect = textGroup.getBoundingClientRect();
+        const rect = (bgRect || textGroup).getBoundingClientRect();
         this.callbacks.onDoubleClick(ann.id, rect);
       }
     });
@@ -1679,6 +2000,24 @@ export class AnnotationRenderer {
       }
     }
 
+    // 旋转操作仅依赖角度差，提前于 deltaNormX 分发（同时已在初始化写入 startSvgPt 双保险）
+    if (ds.mode === "rotate-box") {
+      const nowAngle = Math.atan2(nowPt.y - ds.centerY, nowPt.x - ds.centerX);
+      let deltaDeg = ((nowAngle - ds.startAngle) * 180) / Math.PI;
+      while (deltaDeg > 180) deltaDeg -= 360;
+      while (deltaDeg < -180) deltaDeg += 360;
+      const rawDeg = clamp(ds.originRotation + deltaDeg, -8, 8);
+      // 接近水平（|deg| <= 0.7°）时轻轻磁吸回正 0°
+      const snappedDeg = Math.abs(rawDeg) <= 0.7 ? 0 : Math.round(rawDeg * 10) / 10;
+      ds.currentRotation = snappedDeg;
+      ds.textGroupEl.setAttribute(
+        "transform",
+        `rotate(${snappedDeg} ${ds.centerX.toFixed(2)} ${ds.centerY.toFixed(2)})`
+      );
+      this._renderRotateBadge(ds.centerX, ds.badgeTopY, snappedDeg, ds.scale);
+      return;
+    }
+
     const deltaNormX = (nowPt.x - ds.startSvgPt.x) / this.width;
     const deltaNormY = (nowPt.y - ds.startSvgPt.y) / this.height;
 
@@ -1773,17 +2112,69 @@ export class AnnotationRenderer {
       return;
     }
 
-    // mode === "move-box"
+    if (ds.mode === "batch-move-box") {
+      let minDx = -Infinity;
+      let maxDx = Infinity;
+      let minDy = -Infinity;
+      let maxDy = Infinity;
+      for (const item of ds.items) {
+        minDx = Math.max(minDx, 0.01 - item.originBox.x);
+        maxDx = Math.min(maxDx, Math.max(0.01, 0.99 - item.originBox.w) - item.originBox.x);
+        minDy = Math.max(minDy, 0.01 - item.originBox.y);
+        maxDy = Math.min(maxDy, Math.max(0.01, 0.99 - item.originBox.h) - item.originBox.y);
+      }
+      const dx = clamp(deltaNormX, minDx, maxDx);
+      const dy = clamp(deltaNormY, minDy, maxDy);
+      const shiftPxX = dx * this.width;
+      const shiftPxY = dy * this.height;
+
+      for (const item of ds.items) {
+        const nextBox = {
+          ...item.originBox,
+          x: clamp(item.originBox.x + dx, 0.01, Math.max(0.01, 0.99 - item.originBox.w)),
+          y: clamp(item.originBox.y + dy, 0.01, Math.max(0.01, 0.99 - item.originBox.h)),
+        };
+        item.currentBox = nextBox;
+        const rot = item.annSnapshot.rotation || 0;
+        item.textGroupEl.setAttribute(
+          "transform",
+          `translate(${shiftPxX.toFixed(2)} ${shiftPxY.toFixed(2)}) rotate(${rot} ${item.originLayout.cx.toFixed(2)} ${item.originLayout.cy.toFixed(2)})`
+        );
+        const nextStrokes = rebuildArrowStrokes(
+          item.annSnapshot.strokes,
+          nextBox,
+          item.annSnapshot.anchor,
+          item.id
+        );
+        item.currentStrokes = nextStrokes;
+        if (item.strokesGroupEl) {
+          this._populateStrokesGroup(
+            item.strokesGroupEl,
+            nextStrokes,
+            item.annSnapshot.color,
+            ds.scale
+          );
+        }
+      }
+      return;
+    }
+
+    // mode === "move-box"（带智能磁吸对齐参考线，按住 Alt 键临时自由微调）
+    const rawX = clamp(ds.originBox.x + deltaNormX, 0.01, Math.max(0.01, 0.99 - ds.originBox.w));
+    const rawY = clamp(ds.originBox.y + deltaNormY, 0.01, Math.max(0.01, 0.99 - ds.originBox.h));
+    const snapped = this._applySnapAndRenderGuides(ds, rawX, rawY, Boolean(evt.altKey));
+
     const nextBox = {
       ...ds.originBox,
-      x: clamp(ds.originBox.x + deltaNormX, 0.01, Math.max(0.01, 0.99 - ds.originBox.w)),
-      y: clamp(ds.originBox.y + deltaNormY, 0.01, Math.max(0.01, 0.99 - ds.originBox.h)),
+      x: snapped.x,
+      y: snapped.y,
     };
     ds.currentBox = nextBox;
 
     const shiftPxX = (nextBox.x - ds.originBox.x) * this.width;
     const shiftPxY = (nextBox.y - ds.originBox.y) * this.height;
-    const originLayout = layoutWrappedText(ds.annSnapshot, this.width, this.height, this.fontFamily);
+    const originLayout =
+      ds.originLayout || layoutWrappedText(ds.annSnapshot, this.width, this.height, this.fontFamily);
     const rot = ds.annSnapshot.rotation || 0;
     ds.textGroupEl.setAttribute(
       "transform",
@@ -1800,12 +2191,14 @@ export class AnnotationRenderer {
     this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
   }
 
-  /** 松手结束交互：干净清理临时预览并提交回调 */
+  /** 松手结束交互：干净清理临时预览、参考线与旋转气泡并提交回调 */
   _handlePointerUp() {
     if (!this.interaction) return;
     const ds = this.interaction;
     this.interaction = null;
 
+    this._clearAlignGuides();
+    this._clearRotateBadge();
     if (ds.tempEl && ds.tempEl.parentNode) {
       ds.tempEl.remove();
     }
@@ -1853,6 +2246,25 @@ export class AnnotationRenderer {
 
     if (this.callbacks.onInteractionActiveChange) {
       this.callbacks.onInteractionActiveChange(false);
+    }
+
+    if (ds.mode === "rotate-box") {
+      if (this.callbacks.onBoxRotateEnd) {
+        this.callbacks.onBoxRotateEnd(ds.id, ds.currentRotation);
+      }
+      return;
+    }
+
+    if (ds.mode === "batch-move-box") {
+      if (this.callbacks.onBatchDragEnd) {
+        const updates = ds.items.map((item) => ({
+          id: item.id,
+          box: item.currentBox,
+          strokes: item.currentStrokes,
+        }));
+        this.callbacks.onBatchDragEnd(updates);
+      }
+      return;
     }
 
     if (ds.mode === "move-anchor" || ds.mode === "resize-anchor") {

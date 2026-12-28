@@ -460,6 +460,7 @@ class TestContracts(unittest.TestCase):
             "chk-only-unmastered",
             "context-menu",
             "floating-ann-bar",
+            "fab-multi-count",
             "fab-font-dec",
             "fab-font-inc",
             "fab-mark-type",
@@ -476,6 +477,7 @@ class TestContracts(unittest.TestCase):
             "btn-shortcuts-help",
             "shortcuts-modal",
             "btn-close-shortcuts",
+            "inspector-resizer",
         ):
             self.assertIn(required_id, html_ids, f"index.html 缺少关键控件 ID: #{required_id}")
 
@@ -570,6 +572,63 @@ class TestContracts(unittest.TestCase):
         self.assertIn("clipboardData.files", app_text)
         self.assertIn("toggleShortcutsModal", app_text)
         self.assertIn("inkPulseRing", css_text)
+        # V1.5.0 专业画板精雕交互契约与防回归断言
+        self.assertIn("V1.5.0", html_text)
+        self.assertRegex(html_text, r'id="prop-rotation"[^>]*min="-8"[^>]*max="8"')
+        self.assertIn("selectedIds", state_text)
+        self.assertIn("toggleSelectAnnotation", state_text)
+        self.assertIn("setSelectedIds", state_text)
+        self.assertIn("getSelectedAnnotations", state_text)
+        self.assertIn("batchUpdateAnnotations", state_text)
+        self.assertIn("batchDeleteAnnotations", state_text)
+        self.assertIn("reorderPage", state_text)
+        self.assertIn("setInlineEditingId", renderer_text)
+        self.assertIn("box-rotate-stem", renderer_text)
+        self.assertIn("box-rotate-handle", renderer_text)
+        self.assertIn("rotate-box", renderer_text)
+        self.assertIn("onBoxRotateEnd", renderer_text)
+        self.assertIn("batch-move-box", renderer_text)
+        self.assertIn("onBatchDragEnd", renderer_text)
+        self.assertIn("_applySnapAndRenderGuides", renderer_text)
+        self.assertIn("align-guide-line", renderer_text)
+        self.assertIn("is-multi-selected", renderer_text)
+        self.assertIn("application/x-inkmate-page-index", app_text)
+        self.assertIn("isInternalPageDrag", app_text)
+        self.assertIn("inkmate_layout_prefs", app_text)
+        self.assertIn("applyInspectorWidthPx", app_text)
+        self.assertIn("restoreLayoutPrefs", app_text)
+        self.assertIn("is-wysiwyg", app_text)
+        self.assertIn("onBoxRotateEnd", app_text)
+        self.assertIn("onBatchDragEnd", app_text)
+        self.assertIn("reorderPage", app_text)
+        self.assertIn("batchUpdateAnnotations", app_text)
+        self.assertIn("batchDeleteAnnotations", app_text)
+        self.assertIn("isZoomedBeyondFit", app_text)
+        # V1.5.0 热修防回归断言：rotate-box 提前于 startSvgPt 差值计算且初始化携带 startSvgPt；minimap 保留基础类名
+        rotate_init_match = re.search(
+            r'mode:\s*"rotate-box"[\s\S]{0,400}?startSvgPt', renderer_text
+        )
+        self.assertIsNotNone(
+            rotate_init_match, "rotate-box 初始化 this.interaction 必须包含 startSvgPt 双保险"
+        )
+        move_fn_idx = renderer_text.index("_handlePointerMove(evt)")
+        move_body = renderer_text[move_fn_idx:]
+        self.assertLess(
+            move_body.index('ds.mode === "rotate-box"'),
+            move_body.index("ds.startSvgPt.x"),
+            "_handlePointerMove 中 rotate-box 分支必须位于 ds.startSvgPt.x 计算之前",
+        )
+        self.assertIn('minimap.classList.add("canvas-minimap")', app_text)
+        self.assertNotIn("minimap.className", app_text)
+        self.assertIn("--inspector-width", css_text)
+        self.assertIn(".inspector-resizer", css_text)
+        self.assertIn(".box-rotate-handle", css_text)
+        self.assertIn(".align-guide-line", css_text)
+        self.assertIn(".is-inline-editing", css_text)
+        self.assertIn(".is-wysiwyg", css_text)
+        self.assertIn(".is-multi-selected", css_text)
+        self.assertIn(".is-drag-over-before", css_text)
+        self.assertIn(".fab-multi-count", css_text)
         self.assertIn("pageSummary", state_text)
         self.assertIn("normalizeTags", state_text)
         self.assertIn("clozeMode", state_text)
