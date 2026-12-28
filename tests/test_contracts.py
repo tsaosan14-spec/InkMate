@@ -478,6 +478,25 @@ class TestContracts(unittest.TestCase):
             "shortcuts-modal",
             "btn-close-shortcuts",
             "inspector-resizer",
+            "btn-copy-merged",
+            "btn-export-preview",
+            "export-preview-modal",
+            "btn-close-export-preview",
+            "export-preview-img",
+            "export-preview-meta",
+            "select-export-quality",
+            "select-export-content",
+            "chk-export-arrows",
+            "btn-preview-copy",
+            "btn-preview-download",
+            "btn-stroke-thin",
+            "btn-stroke-medium",
+            "btn-stroke-thick",
+            "notebook-switcher",
+            "select-notebook",
+            "btn-notebook-add",
+            "btn-notebook-rename",
+            "btn-notebook-delete",
         ):
             self.assertIn(required_id, html_ids, f"index.html 缺少关键控件 ID: #{required_id}")
 
@@ -572,9 +591,42 @@ class TestContracts(unittest.TestCase):
         self.assertIn("clipboardData.files", app_text)
         self.assertIn("toggleShortcutsModal", app_text)
         self.assertIn("inkPulseRing", css_text)
-        # V1.5.0 专业画板精雕交互契约与防回归断言
-        self.assertIn("V1.5.0", html_text)
+        # V1.5.0 + V1.6.0 专业画板与手绘多本契约与防回归断言
+        self.assertIn("V1.6.0", html_text)
         self.assertRegex(html_text, r'id="prop-rotation"[^>]*min="-8"[^>]*max="8"')
+        # V1.6.0 多本持久化与旧键无损迁移
+        self.assertIn("notebooks_index", storage_text)
+        self.assertIn('"current_notebook"', storage_text)
+        self.assertIn("listNotebooksMeta", storage_text)
+        self.assertIn("loadNotebookById", storage_text)
+        self.assertIn("saveNotebookById", storage_text)
+        self.assertIn("deleteNotebookById", storage_text)
+        self.assertIn("ensureNotebooksIndex", storage_text)
+        # V1.6.0 一键复制合成图与双画质预览导出
+        self.assertIn("renderPageToBlob", exporter_text)
+        self.assertIn("copyMergedPngToClipboard", exporter_text)
+        self.assertIn("triggerBlobDownload", exporter_text)
+        # V1.6.0 自由笔 3 档粗细 + Shift 15° 直线拉直 + 套索圈选 + 多本状态
+        self.assertIn("DRAW_WIDTH_LEVELS", state_text)
+        self.assertIn("drawWidthLevel", state_text)
+        self.assertIn("setDrawWidthLevel", state_text)
+        self.assertIn("activeNotebookId", state_text)
+        self.assertIn("setNotebooksMeta", state_text)
+        self.assertIn("buildStraightLinePoints", renderer_text)
+        self.assertIn("Math.PI / 12", renderer_text)
+        self.assertIn("region-lasso-path", renderer_text)
+        self.assertIn("tempLassoEl", renderer_text)
+        self.assertIn("flushSaveCurrentNotebookNow", app_text)
+        self.assertIn("openExportPreviewModal", app_text)
+        self.assertIn("refreshExportPreview", app_text)
+        self.assertIn("copyMergedPngToClipboard", app_text)
+        # V1.6.0 1280px 顶栏单行不折行与新样式契约
+        self.assertIn("max-width: 1420px", css_text)
+        self.assertIn("white-space: nowrap;", css_text)
+        self.assertIn(".stroke-width-group", css_text)
+        self.assertIn(".region-lasso-path", css_text)
+        self.assertIn(".notebook-switcher", css_text)
+        self.assertIn(".export-preview-card", css_text)
         self.assertIn("selectedIds", state_text)
         self.assertIn("toggleSelectAnnotation", state_text)
         self.assertIn("setSelectedIds", state_text)

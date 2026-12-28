@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>墨伴 InkMate V1.5.0 — 四色手写批注与复习工作台</title>
+  <title>墨伴 InkMate V1.6.0 — 四色手写批注与复习工作台</title>
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
@@ -99,6 +99,13 @@
             <span>导出 ▾</span>
           </button>
           <div id="menu-export" class="dropdown-menu hidden" role="menu">
+            <button id="btn-copy-merged" class="dropdown-item" type="button" role="menuitem" disabled>
+              一键复制带批注合成图
+            </button>
+            <button id="btn-export-preview" class="dropdown-item" type="button" role="menuitem" disabled>
+              导出预览与画质…
+            </button>
+            <div class="dropdown-sep"></div>
             <button id="btn-export-merged" class="dropdown-item" type="button" role="menuitem" disabled>
               导出合成图 PNG（原图+批注）
             </button>
@@ -221,6 +228,18 @@
           <option value="encouragement">绿笔</option>
           <option value="inspiration">紫笔</option>
         </select>
+        <!-- V1.6.0 自由笔 3 档粗细圆点按钮组 -->
+        <div class="stroke-width-group" role="group" aria-label="自由手绘笔粗细档位">
+          <button id="btn-stroke-thin" class="stroke-width-btn" type="button" data-width="thin" title="细笔触（按住 Shift 自动拉直直线）" aria-label="细笔触">
+            <span class="stroke-dot is-thin" aria-hidden="true"></span>
+          </button>
+          <button id="btn-stroke-medium" class="stroke-width-btn is-active" type="button" data-width="medium" title="中等笔触（默认，按住 Shift 自动拉直直线）" aria-label="中等笔触">
+            <span class="stroke-dot is-medium" aria-hidden="true"></span>
+          </button>
+          <button id="btn-stroke-thick" class="stroke-width-btn" type="button" data-width="thick" title="粗笔触（按住 Shift 自动拉直直线）" aria-label="粗笔触">
+            <span class="stroke-dot is-thick" aria-hidden="true"></span>
+          </button>
+        </div>
       </div>
 
       <button id="btn-rotate-page" class="btn btn-subtle subbar-btn" type="button" disabled title="将当前页原图顺时针无损旋转 90° 并重新分析">
@@ -252,6 +271,15 @@
               <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
+        </div>
+        <!-- V1.6.0 左侧极简学科多笔记本切换条 -->
+        <div id="notebook-switcher" class="notebook-switcher" role="region" aria-label="多笔记本切换">
+          <select id="select-notebook" class="notebook-select" aria-label="选择当前笔记本" title="按学科或课程切换独立笔记本"></select>
+          <div class="notebook-ops">
+            <button id="btn-notebook-add" class="notebook-op-btn" type="button" title="新建学科笔记本" aria-label="新建笔记本">+</button>
+            <button id="btn-notebook-rename" class="notebook-op-btn" type="button" title="重命名当前笔记本" aria-label="重命名当前笔记本">✎</button>
+            <button id="btn-notebook-delete" class="notebook-op-btn is-del" type="button" title="删除当前笔记本（至少保留 1 本）" aria-label="删除当前笔记本">×</button>
+          </div>
         </div>
         <div class="pages-sidebar-actions">
           <button id="btn-add-pages" class="btn btn-primary pages-add-btn" type="button" title="追加一页或多页笔记图片到当前笔记本">
@@ -754,12 +782,53 @@
         </section>
         <section class="shortcuts-group" aria-label="效率技巧快捷键">
           <h4 class="shortcuts-group-title">效率技巧</h4>
+          <div class="shortcut-row"><span class="shortcut-desc">自由笔拉直 15° 吸附直线</span><span class="shortcut-keys"><kbd>Shift</kbd>+<kbd>自由笔</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">粘贴剪贴板截图秒批注</span><span class="shortcut-keys"><kbd>Ctrl</kbd>+<kbd>V</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">撤销上一步操作</span><span class="shortcut-keys"><kbd>Ctrl</kbd>+<kbd>Z</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">重做操作</span><span class="shortcut-keys"><kbd>Ctrl</kbd>+<kbd>Y</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">取消工具 / 关闭弹窗</span><span class="shortcut-keys"><kbd>Esc</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">打开 / 关闭本速查窗</span><span class="shortcut-keys"><kbd>?</kbd></span></div>
         </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- V1.6.0 导出预览与高清/轻量双画质弹窗 -->
+  <div id="export-preview-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-preview-title">
+    <div class="modal-card export-preview-card">
+      <div class="modal-head">
+        <h3 id="export-preview-title" class="modal-title">导出预览与画质设置</h3>
+        <button id="btn-close-export-preview" class="btn btn-icon-sm" type="button" aria-label="关闭导出预览弹窗">✕</button>
+      </div>
+      <div class="export-preview-stage">
+        <img id="export-preview-img" class="export-preview-img" alt="导出效果实时预览" />
+      </div>
+      <div class="export-preview-controls">
+        <label class="export-ctrl-field">
+          <span>导出画质</span>
+          <select id="select-export-quality" class="form-select">
+            <option value="hd_png" selected>原图高清 PNG（无损）</option>
+            <option value="lite_jpeg">轻量分享 JPEG（1600px · 体积小）</option>
+          </select>
+        </label>
+        <label class="export-ctrl-field">
+          <span>导出内容</span>
+          <select id="select-export-content" class="form-select">
+            <option value="merged" selected>带批注合成图（原图+批注）</option>
+            <option value="overlay">纯批注层（透明背景）</option>
+          </select>
+        </label>
+        <label class="export-ctrl-check">
+          <input id="chk-export-arrows" type="checkbox" />
+          <span>附带引导线箭头</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <span id="export-preview-meta" class="export-preview-meta">正在渲染高清预览…</span>
+        <div class="btn-group">
+          <button id="btn-preview-copy" class="btn btn-subtle" type="button">复制到剪贴板</button>
+          <button id="btn-preview-download" class="btn btn-primary" type="button">下载图片</button>
+        </div>
       </div>
     </div>
   </div>

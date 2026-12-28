@@ -189,6 +189,8 @@ body {
   background: var(--paper-subtle);
   border: 1px solid var(--border-soft);
   color: var(--ink-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .mode-badge.is-online {
@@ -212,7 +214,7 @@ body {
 
 .mode-select {
   height: 33px;
-  padding: 0 26px 0 10px;
+  padding: 0 24px 0 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-soft);
   background-color: var(--paper-subtle);
@@ -222,6 +224,8 @@ body {
   font-weight: 500;
   cursor: pointer;
   outline: none;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
@@ -303,8 +307,10 @@ body {
 }
 
 .subbar-select {
-  padding: 0 22px 0 8px;
+  padding: 0 20px 0 7px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .subbar-select:hover {
@@ -380,7 +386,66 @@ body {
 }
 
 .subbar-color-select {
-  min-width: 70px;
+  min-width: 62px;
+}
+
+/* V1.6.0 自由笔 3 档粗细小圆点按钮组 */
+.stroke-width-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--paper-subtle);
+  border: 1px solid var(--border-soft);
+  flex-shrink: 0;
+}
+
+.stroke-width-btn {
+  width: 24px;
+  height: 25px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.stroke-width-btn:hover {
+  background: rgba(255, 255, 255, 0.8);
+}
+
+.stroke-width-btn.is-active {
+  background: var(--brand-primary);
+}
+
+.stroke-dot {
+  border-radius: 50%;
+  background: var(--ink-secondary);
+  display: block;
+}
+
+.stroke-width-btn.is-active .stroke-dot {
+  background: #FCF9F3;
+}
+
+.stroke-dot.is-thin {
+  width: 4px;
+  height: 4px;
+}
+
+.stroke-dot.is-medium {
+  width: 6px;
+  height: 6px;
+}
+
+.stroke-dot.is-thick {
+  width: 9px;
+  height: 9px;
 }
 
 .topbar-divider {
@@ -388,6 +453,94 @@ body {
   height: 22px;
   background: var(--border-soft);
   margin: 0 2px;
+  flex-shrink: 0;
+}
+
+/* V1.6.0 顶栏与二级条所有控件强制单行不折行 */
+.topbar .btn,
+.topbar .layer-pill,
+.topbar .mode-badge,
+.topbar .mode-select,
+.subbar .btn,
+.subbar .subbar-select,
+.subbar .tool-seg-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.brand-title {
+  white-space: nowrap;
+}
+
+/* 1280px ~ 1420px 笔记本屏幕顶栏与二级条单行不折行精细适配 */
+@media (max-width: 1420px) {
+  .topbar {
+    gap: 5px;
+    padding: 5px 10px;
+  }
+  .topbar-left,
+  .topbar-center,
+  .topbar-right {
+    gap: 4px;
+  }
+  .topbar .btn {
+    padding: 0 8px;
+    font-size: 12.5px;
+  }
+  .mode-select {
+    padding: 0 18px 0 7px;
+    font-size: 12px;
+    max-width: 124px;
+  }
+  .layer-toggles {
+    gap: 3px;
+    padding: 2px 4px;
+  }
+  .layer-pill {
+    padding: 0 7px;
+    gap: 4px;
+    font-size: 12px;
+  }
+  .subbar {
+    gap: 4px;
+    padding: 4px 10px;
+  }
+  .subbar .subbar-btn {
+    padding: 0 7px;
+    font-size: 12px;
+  }
+  .subbar .subbar-select {
+    padding: 0 16px 0 6px;
+    font-size: 12px;
+    max-width: 108px;
+  }
+  .subbar .tool-seg-btn {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .subbar-hint-group {
+    flex: 1 1 110px;
+    min-width: 90px;
+    max-width: 180px;
+  }
+}
+
+@media (max-width: 1340px) {
+  .brand-en {
+    display: none;
+  }
+  .mode-badge {
+    font-size: 10.5px;
+    padding: 2px 6px;
+  }
+  .topbar .btn {
+    padding: 0 7px;
+    font-size: 12px;
+  }
+  .layer-pill {
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
 }
 
 /* ==================== 按钮体系 ==================== */
@@ -584,6 +737,8 @@ body {
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.15s ease;
 }
 
@@ -651,10 +806,78 @@ body {
 }
 
 .pages-sidebar.is-collapsed .pages-sidebar-title,
+.pages-sidebar.is-collapsed .notebook-switcher,
 .pages-sidebar.is-collapsed .pages-sidebar-actions,
 .pages-sidebar.is-collapsed .pages-list,
 .pages-sidebar.is-collapsed .pages-sidebar-foot {
   display: none;
+}
+
+/* V1.6.0 左侧极简学科多笔记本切换条 */
+.notebook-switcher {
+  padding: 7px 8px 6px;
+  border-bottom: 1px solid var(--border-soft);
+  background: #FAF5EC;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.notebook-select {
+  width: 100%;
+  height: 27px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: #FFFFFF;
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
+  cursor: pointer;
+}
+
+.notebook-select:focus {
+  border-color: var(--brand-primary);
+}
+
+.notebook-ops {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.notebook-op-btn {
+  flex: 1;
+  height: 22px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid var(--border-soft);
+  background: var(--paper-surface);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.notebook-op-btn:hover:not(:disabled) {
+  background: var(--paper-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.notebook-op-btn.is-del:hover:not(:disabled) {
+  background: rgba(200, 30, 36, 0.12);
+  border-color: rgba(200, 30, 36, 0.35);
+  color: var(--color-danger);
+}
+
+.notebook-op-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 .pages-sidebar.is-collapsed #btn-toggle-pages svg {
@@ -1056,8 +1279,17 @@ body {
 }
 
 .region-select-rect {
+  fill: rgba(61, 90, 88, 0.08);
+  stroke: rgba(61, 90, 88, 0.58);
+  pointer-events: none;
+}
+
+/* V1.6.0 魔术手绘套索圈选青绿虚线路径 */
+.region-lasso-path {
   fill: rgba(61, 90, 88, 0.12);
-  stroke: #3D5A58;
+  stroke: #2F7D6D;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   pointer-events: none;
 }
 
@@ -3141,6 +3373,78 @@ body {
 
 .shortcuts-modal-card {
   width: min(720px, 95vw);
+}
+
+/* V1.6.0 导出预览与高清/轻量双画质暖纸弹窗 */
+.export-preview-card {
+  width: min(640px, 95vw);
+}
+
+.export-preview-stage {
+  width: 100%;
+  height: min(360px, 46vh);
+  border-radius: var(--radius-md);
+  background: var(--desk-bg);
+  background-image: radial-gradient(var(--desk-dot) 1px, transparent 1px);
+  background-size: 16px 16px;
+  border: 1px solid var(--border-soft);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 12px;
+}
+
+.export-preview-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 5px;
+  box-shadow: var(--shadow-paper);
+}
+
+.export-preview-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.export-ctrl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.export-ctrl-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.export-ctrl-check input {
+  accent-color: var(--brand-primary);
+  cursor: pointer;
+}
+
+.export-preview-meta {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 680px) {
+  .export-preview-controls {
+    grid-template-columns: 1fr;
+  }
 }
 
 .shortcuts-grid {

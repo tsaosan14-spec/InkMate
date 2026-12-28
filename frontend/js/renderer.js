@@ -17,6 +17,7 @@ import {
   CATEGORY_ORDER,
   DEFAULT_CATEGORIES,
   DEFAULT_FONT_SIZE,
+  DRAW_WIDTH_LEVELS,
   clamp,
   getFontFamilyByPreset,
 } from "./state.js";
@@ -744,6 +745,40 @@ function pointToPolylineDistPx(px, py, normPoints, width, height) {
   return minD;
 }
 
+/**
+ * V1.6.0 自由笔 Shift 直线拉直算法：
+ * 在像素坐标系下把起点到当前点吸附到 15° 整数倍角度，并均匀采样 14 个点保留钢笔起收笔锋
+ */
+function buildStraightLinePoints(startNorm, endNorm, width, height) {
+  const sx = startNorm[0] * width;
+  const sy = startNorm[1] * height;
+  const ex = endNorm[0] * width;
+  const ey = endNorm[1] * height;
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const len = Math.hypot(dx, dy);
+  if (len < 2) {
+    return [startNorm, endNorm];
+  }
+
+  const rawAngle = Math.atan2(dy, dx);
+  const stepRad = Math.PI / 12; // 15°
+  const snappedAngle = Math.round(rawAngle / stepRad) * stepRad;
+  const snappedEx = clamp((sx + Math.cos(snappedAngle) * len) / width, 0.003, 0.997);
+  const snappedEy = clamp((sy + Math.sin(snappedAngle) * len) / height, 0.003, 0.997);
+
+  const segments = 14;
+  const pts = [];
+  for (let i = 0; i <= segments; i += 1) {
+    const t = i / segments;
+    pts.push([
+      startNorm[0] + (snappedEx - startNorm[0]) * t,
+      startNorm[1] + (snappedEy - startNorm[1]) * t,
+    ]);
+  }
+  return pts;
+}
+
 /** 创建带属性的 SVG 元素 */
 function createSvgEl(tag, attrs = {}) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -768,6 +803,7 @@ export class AnnotationRenderer {
     this.revealedClozeSet = new Set();
     this.activeTool = "select"; // select | region | crop | pen | highlighter | eraser
     this.drawCategory = "correction";
+    this.drawWidthLevel = "medium"; // V1.6.0 自由笔 3 档粗细
     this.drawColor = "#C81E24";
     this.isPanning = false;
     this.lastState = null;
@@ -798,6 +834,7 @@ export class AnnotationRenderer {
       this.activeTool = nextTool;
     }
     this.drawCategory = state.drawCategory || "correction";
+    this.drawWidthLevel = DRAW_WIDTH_LEVELS[state.drawWidthLevel] ? state.drawWidthLevel : "medium";
     const catMeta = state.categories?.[this.drawCategory];
     this.drawColor = catMeta?.color || "#C81E24";
     this._updateSvgModeClasses();
@@ -843,6 +880,9 @@ export class AnnotationRenderer {
     if (!this.interaction) return;
     if (this.interaction.tempEl && this.interaction.tempEl.parentNode) {
       this.interaction.tempEl.remove();
+    }
+    if (this.interaction.tempLassoEl && this.interaction.tempLassoEl.parentNode) {
+      this.interaction.tempLassoEl.remove();
     }
     const wasDragging = Boolean(this.interaction.moved);
     this.interaction = null;
@@ -1856,10 +1896,42 @@ export class AnnotationRenderer {
     const startNormY = clamp(startPt.y / this.height, 0.005, 0.995);
     const layers = this._ensureLayers();
 
-    if (this.activeTool === "region" || this.activeTool === "crop") {
-      const isCrop = this.activeTool === "crop";
+    if (this.activeTool === "region") {
+      // V1.6.0 魔术手绘套索圈选：自由套索路径 + 柔和紧致外接框同步提示
+      const lassoEl = createSvgEl("path", {
+        class: "region-lasso-path",
+        d: `M ${(startNormX * this.width).toFixed(2)} ${(startNormY * this.height).toFixed(2)}`,
+        "stroke-width": Math.max(2.2, 2.5 * scale).toFixed(2),
+        "stroke-dasharray": `${(7 * scale).toFixed(1)} ${(4.5 * scale).toFixed(1)}`,
+      });
       const rectEl = createSvgEl("rect", {
-        class: isCrop ? "crop-select-rect" : "region-select-rect",
+        class: "region-select-rect",
+        x: (startNormX * this.width).toFixed(2),
+        y: (startNormY * this.height).toFixed(2),
+        width: "0",
+        height: "0",
+        "stroke-width": Math.max(1.5, 1.8 * scale).toFixed(2),
+        "stroke-dasharray": `${(6 * scale).toFixed(1)} ${(5 * scale).toFixed(1)}`,
+      });
+      layers._overlay.appendChild(rectEl);
+      layers._overlay.appendChild(lassoEl);
+
+      this.interaction = {
+        mode: "region",
+        startNorm: [startNormX, startNormY],
+        lassoPoints: [[startNormX, startNormY]],
+        lastPx: [startPt.x, startPt.y],
+        currentBox: { x: startNormX, y: startNormY, w: 0, h: 0 },
+        tempEl: rectEl,
+        tempLassoEl: lassoEl,
+        scale,
+      };
+      return;
+    }
+
+    if (this.activeTool === "crop") {
+      const rectEl = createSvgEl("rect", {
+        class: "crop-select-rect",
         x: (startNormX * this.width).toFixed(2),
         y: (startNormY * this.height).toFixed(2),
         width: "0",
@@ -1870,7 +1942,7 @@ export class AnnotationRenderer {
       layers._overlay.appendChild(rectEl);
 
       this.interaction = {
-        mode: isCrop ? "crop" : "region",
+        mode: "crop",
         startNorm: [startNormX, startNormY],
         currentBox: { x: startNormX, y: startNormY, w: 0, h: 0 },
         tempEl: rectEl,
@@ -1881,13 +1953,15 @@ export class AnnotationRenderer {
     if (this.activeTool === "pen" || this.activeTool === "highlighter") {
       const tool = this.activeTool;
       const isHighlighter = tool === "highlighter";
+      const widthSpec = DRAW_WIDTH_LEVELS[this.drawWidthLevel] || DRAW_WIDTH_LEVELS.medium;
+      const strokeBaseW = isHighlighter ? widthSpec.highlighter : widthSpec.pen;
       const previewEl = createSvgEl("path", {
         class: isHighlighter ? "freehand-highlighter-path" : "freehand-pen-path",
         d: "",
         fill: isHighlighter ? "none" : this.drawColor,
         "fill-opacity": isHighlighter ? "0" : "0.94",
         stroke: isHighlighter ? this.drawColor : "none",
-        "stroke-width": isHighlighter ? Math.max(10, 15 * scale).toFixed(2) : "0",
+        "stroke-width": isHighlighter ? Math.max(8, strokeBaseW * scale).toFixed(2) : "0",
         "stroke-opacity": isHighlighter ? "0.34" : "0",
       });
       layers._overlay.appendChild(previewEl);
@@ -1897,9 +1971,12 @@ export class AnnotationRenderer {
         tool,
         category: this.drawCategory,
         color: this.drawColor,
-        width: isHighlighter ? 15 : 3.0,
+        width: strokeBaseW,
         opacity: isHighlighter ? 0.34 : 0.94,
+        startNorm: [startNormX, startNormY],
         points: [[startNormX, startNormY]],
+        previewPoints: null,
+        straightActive: false,
         lastPx: [startPt.x, startPt.y],
         tempEl: previewEl,
         scale,
@@ -1947,7 +2024,45 @@ export class AnnotationRenderer {
     const ds = this.interaction;
     const nowPt = this._clientToSvgPoint(evt.clientX, evt.clientY);
 
-    if (ds.mode === "region" || ds.mode === "crop") {
+    if (ds.mode === "region") {
+      const distPx = Math.hypot(nowPt.x - ds.lastPx[0], nowPt.y - ds.lastPx[1]);
+      if (distPx < Math.max(3, 3.5 * ds.scale)) return;
+
+      ds.lastPx = [nowPt.x, nowPt.y];
+      const nx = clamp(nowPt.x / this.width, 0.005, 0.995);
+      const ny = clamp(nowPt.y / this.height, 0.005, 0.995);
+      ds.lassoPoints.push([nx, ny]);
+
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [px, py] of ds.lassoPoints) {
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+      }
+      ds.currentBox = {
+        x: minX,
+        y: minY,
+        w: Math.max(0, maxX - minX),
+        h: Math.max(0, maxY - minY),
+      };
+
+      ds.tempEl.setAttribute("x", (ds.currentBox.x * this.width).toFixed(2));
+      ds.tempEl.setAttribute("y", (ds.currentBox.y * this.height).toFixed(2));
+      ds.tempEl.setAttribute("width", (ds.currentBox.w * this.width).toFixed(2));
+      ds.tempEl.setAttribute("height", (ds.currentBox.h * this.height).toFixed(2));
+
+      if (ds.tempLassoEl) {
+        const smoothD = pointsToSmoothPath(ds.lassoPoints, this.width, this.height);
+        ds.tempLassoEl.setAttribute("d", smoothD ? `${smoothD} Z` : "");
+      }
+      return;
+    }
+
+    if (ds.mode === "crop") {
       const nx = clamp(nowPt.x / this.width, 0.005, 0.995);
       const ny = clamp(nowPt.y / this.height, 0.005, 0.995);
       const x = Math.min(ds.startNorm[0], nx);
@@ -1964,19 +2079,29 @@ export class AnnotationRenderer {
     }
 
     if (ds.mode === "draw") {
-      const distPx = Math.hypot(nowPt.x - ds.lastPx[0], nowPt.y - ds.lastPx[1]);
-      if (distPx < Math.max(2.2, 2.5 * ds.scale)) return;
+      const nx = clamp(nowPt.x / this.width, 0.003, 0.997);
+      const ny = clamp(nowPt.y / this.height, 0.003, 0.997);
+      let renderPoints;
 
-      ds.lastPx = [nowPt.x, nowPt.y];
-      ds.points.push([
-        clamp(nowPt.x / this.width, 0.003, 0.997),
-        clamp(nowPt.y / this.height, 0.003, 0.997),
-      ]);
+      if (evt.shiftKey) {
+        // V1.6.0 按住 Shift 自动将起点到当前点拉成 15° 吸附直线
+        ds.straightActive = true;
+        ds.previewPoints = buildStraightLinePoints(ds.startNorm, [nx, ny], this.width, this.height);
+        renderPoints = ds.previewPoints;
+      } else {
+        ds.straightActive = false;
+        ds.previewPoints = null;
+        const distPx = Math.hypot(nowPt.x - ds.lastPx[0], nowPt.y - ds.lastPx[1]);
+        if (distPx < Math.max(2.2, 2.5 * ds.scale)) return;
+        ds.lastPx = [nowPt.x, nowPt.y];
+        ds.points.push([nx, ny]);
+        renderPoints = ds.points;
+      }
 
       if (ds.tool === "highlighter") {
-        ds.tempEl.setAttribute("d", pointsToSmoothPath(ds.points, this.width, this.height));
+        ds.tempEl.setAttribute("d", pointsToSmoothPath(renderPoints, this.width, this.height));
       } else {
-        const pixelPts = normalizedToPixelPoints(ds.points, this.width, this.height);
+        const pixelPts = normalizedToPixelPoints(renderPoints, this.width, this.height);
         ds.tempEl.setAttribute(
           "d",
           buildCalligraphyPolygonPath(pixelPts, getStrokeWidthPx(ds, ds.scale))
@@ -2202,9 +2327,12 @@ export class AnnotationRenderer {
     if (ds.tempEl && ds.tempEl.parentNode) {
       ds.tempEl.remove();
     }
+    if (ds.tempLassoEl && ds.tempLassoEl.parentNode) {
+      ds.tempLassoEl.remove();
+    }
 
     if (ds.mode === "region") {
-      if (ds.currentBox.w >= 0.04 && ds.currentBox.h >= 0.03 && this.callbacks.onRegionSelected) {
+      if (ds.currentBox.w >= 0.03 && ds.currentBox.h >= 0.02 && this.callbacks.onRegionSelected) {
         this.callbacks.onRegionSelected(ds.currentBox);
       } else if (this.callbacks.onRegionCancelled) {
         this.callbacks.onRegionCancelled();
@@ -2222,14 +2350,15 @@ export class AnnotationRenderer {
     }
 
     if (ds.mode === "draw") {
-      if (ds.points.length >= 2 && this.callbacks.onFreehandComplete) {
+      const finalPoints = ds.straightActive && ds.previewPoints ? ds.previewPoints : ds.points;
+      if (finalPoints.length >= 2 && this.callbacks.onFreehandComplete) {
         this.callbacks.onFreehandComplete({
           category: ds.category,
           color: ds.color,
           tool: ds.tool,
           width: ds.width,
           opacity: ds.opacity,
-          points: ds.points,
+          points: finalPoints,
         });
       }
       return;

@@ -23,18 +23,24 @@ import {
   rebuildArrowStrokes,
 } from "./renderer.js";
 import {
+  copyMergedPngToClipboard,
   copyOverlayPngToClipboard,
   exportMergedPng,
   exportNotebookToPdf,
   exportOverlayPng,
+  renderPageToBlob,
+  triggerBlobDownload,
 } from "./exporter.js";
 import {
   clearNotebookDB,
   compressImageUrlToDataUrl,
+  deleteNotebookById,
   exportProjectFile,
-  loadNotebookFromDB,
+  listNotebooksMeta,
+  loadNotebookById,
   parseProjectFile,
-  saveNotebookToDB,
+  saveNotebookById,
+  saveNotebooksIndex,
 } from "./storage.js";
 import {
   ReviewCenterController,
@@ -62,6 +68,9 @@ const dom = {
   btnToolHighlighter: document.getElementById("btn-tool-highlighter"),
   btnToolEraser: document.getElementById("btn-tool-eraser"),
   selectDrawCategory: document.getElementById("select-draw-category"),
+  btnStrokeThin: document.getElementById("btn-stroke-thin"),
+  btnStrokeMedium: document.getElementById("btn-stroke-medium"),
+  btnStrokeThick: document.getElementById("btn-stroke-thick"),
   selectFontPreset: document.getElementById("select-font-preset"),
   btnToggleArrows: document.getElementById("btn-toggle-arrows"),
   btnRotatePage: document.getElementById("btn-rotate-page"),
@@ -85,6 +94,8 @@ const dom = {
   btnRegionMode: document.getElementById("btn-region-mode"),
   btnAddAnnotation: document.getElementById("btn-add-annotation"),
   btnRelayout: document.getElementById("btn-relayout"),
+  btnCopyMerged: document.getElementById("btn-copy-merged"),
+  btnExportPreview: document.getElementById("btn-export-preview"),
   btnExportMerged: document.getElementById("btn-export-merged"),
   btnExportOverlay: document.getElementById("btn-export-overlay"),
   btnCopyTransparent: document.getElementById("btn-copy-transparent"),
@@ -95,9 +106,14 @@ const dom = {
   btnFocusMode: document.getElementById("btn-focus-mode"),
   btnExitFocus: document.getElementById("btn-exit-focus"),
 
-  // V2.0 左侧多页笔记栏
+  // V2.0 左侧多页笔记栏 & V1.6.0 学科多笔记本切换条
   pagesSidebar: document.getElementById("pages-sidebar"),
   btnTogglePages: document.getElementById("btn-toggle-pages"),
+  notebookSwitcher: document.getElementById("notebook-switcher"),
+  selectNotebook: document.getElementById("select-notebook"),
+  btnNotebookAdd: document.getElementById("btn-notebook-add"),
+  btnNotebookRename: document.getElementById("btn-notebook-rename"),
+  btnNotebookDelete: document.getElementById("btn-notebook-delete"),
   btnAddPages: document.getElementById("btn-add-pages"),
   inputAddPages: document.getElementById("input-add-pages"),
   pagesList: document.getElementById("pages-list"),
@@ -154,6 +170,17 @@ const dom = {
   minimapViewportBox: document.getElementById("minimap-viewport-box"),
   shortcutsModal: document.getElementById("shortcuts-modal"),
   btnCloseShortcuts: document.getElementById("btn-close-shortcuts"),
+
+  // V1.6.0 导出预览与画质弹窗
+  exportPreviewModal: document.getElementById("export-preview-modal"),
+  btnCloseExportPreview: document.getElementById("btn-close-export-preview"),
+  exportPreviewImg: document.getElementById("export-preview-img"),
+  exportPreviewMeta: document.getElementById("export-preview-meta"),
+  selectExportQuality: document.getElementById("select-export-quality"),
+  selectExportContent: document.getElementById("select-export-content"),
+  chkExportArrows: document.getElementById("chk-export-arrows"),
+  btnPreviewCopy: document.getElementById("btn-preview-copy"),
+  btnPreviewDownload: document.getElementById("btn-preview-download"),
 
   inspectorResizer: document.getElementById("inspector-resizer"),
   inspectorPanel: document.getElementById("inspector-panel"),
@@ -427,6 +454,10 @@ let isMinimapCollapsed = false;
 let stageOverlaySyncRaf = null;
 let draggingPageIndex = null;
 let isResizingInspector = false;
+// V1.6.0 导出预览弹窗状态（释放旧预览 URL 防内存泄漏）
+let exportPreviewObjectUrl = "";
+let exportPreviewLastResult = null;
+let exportPreviewSeq = 0;
 
 /** V1.5.0 读取本地记住的右侧栏宽度与左侧页栏折叠态 */
 function loadLayoutPrefs() {
@@ -564,20 +595,269 @@ const renderer = new AnnotationRenderer(dom.annotationSvg, {
   },
 });
 
-// ==================== IndexedDB 自动静默防抖保存 ====================
+// ==================== IndexedDB 自动静默防抖保存（支持多本隔离） ====================
 function scheduleAutoSaveNotebook() {
   if (autoSaveTimer) {
     clearTimeout(autoSaveTimer);
   }
   autoSaveTimer = setTimeout(async () => {
     autoSaveTimer = null;
+    const activeNbId = store.state.activeNotebookId || "nb_default";
     if (store.state.pages.length === 0) {
-      await clearNotebookDB();
+      await clearNotebookDB(activeNbId);
+      store.setActiveNotebookMeta(activeNbId, { pageCount: 0 });
       return;
     }
     const snapshot = store.exportNotebookSnapshot();
-    await saveNotebookToDB(snapshot);
+    const curNb = (store.state.notebooks || []).find((n) => n.id === activeNbId);
+    await saveNotebookById(activeNbId, snapshot, { name: curNb?.name });
+    store.setActiveNotebookMeta(activeNbId, { pageCount: snapshot.pages.length });
   }, 600);
+}
+
+/** 立即将当前激活笔记本落盘（供切换/新建/删除本子前调用，确保 0 丢失） */
+async function flushSaveCurrentNotebookNow() {
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+  const activeNbId = store.state.activeNotebookId || "nb_default";
+  const curNb = (store.state.notebooks || []).find((n) => n.id === activeNbId);
+  if (store.state.pages.length === 0) {
+    await clearNotebookDB(activeNbId);
+    store.setActiveNotebookMeta(activeNbId, { pageCount: 0 });
+    return;
+  }
+  const snapshot = store.exportNotebookSnapshot();
+  await saveNotebookById(activeNbId, snapshot, { name: curNb?.name });
+  store.setActiveNotebookMeta(activeNbId, { pageCount: snapshot.pages.length });
+}
+
+/** V1.6.0 渲染左侧极简学科多笔记本切换条 */
+function syncNotebookSwitcher(state) {
+  if (!dom.selectNotebook) return;
+  const list = Array.isArray(state.notebooks) ? state.notebooks : [];
+  const activeId = state.activeNotebookId || list[0]?.id || "nb_default";
+
+  const frag = document.createDocumentFragment();
+  for (const nb of list) {
+    const opt = document.createElement("option");
+    opt.value = nb.id;
+    opt.textContent = `${nb.name} (${nb.pageCount || 0}页)`;
+    if (nb.id === activeId) opt.selected = true;
+    frag.appendChild(opt);
+  }
+  dom.selectNotebook.replaceChildren(frag);
+  dom.selectNotebook.value = activeId;
+  dom.btnNotebookDelete.disabled = list.length <= 1 || state.isLoading;
+  dom.btnNotebookAdd.disabled = state.isLoading;
+  dom.btnNotebookRename.disabled = state.isLoading;
+  dom.selectNotebook.disabled = state.isLoading;
+}
+
+/** V1.6.0 切换到目标学科笔记本（先落盘当前本，再无缝加载目标本） */
+async function handleSwitchNotebook(targetNbId) {
+  if (!targetNbId || targetNbId === store.state.activeNotebookId) return;
+  if (store.state.isLoading) {
+    showToast("当前正在处理笔记，请稍候再切换笔记本", "info");
+    syncNotebookSwitcher(store.state);
+    return;
+  }
+
+  commitPendingTextHistory();
+  commitPendingNudgeHistory();
+  closeInlineEditor(true);
+
+  await flushSaveCurrentNotebookNow();
+  const nextList = store.state.notebooks;
+  await saveNotebooksIndex(nextList, targetNbId);
+  store.setNotebooksMeta(nextList, targetNbId);
+
+  pageFileMap.clear();
+  const saved = await loadNotebookById(targetNbId);
+  if (saved && Array.isArray(saved.pages) && saved.pages.length > 0) {
+    store.hydrateNotebook(saved);
+  } else {
+    store.clearNotebook();
+  }
+  const targetMeta = store.state.notebooks.find((n) => n.id === targetNbId);
+  showToast(`已切换到笔记本「${targetMeta?.name || "未命名笔记本"}」`, "info", 2400);
+}
+
+/** V1.6.0 新建学科笔记本 */
+async function handleCreateNotebook() {
+  if (store.state.isLoading) return;
+  const defaultName = `笔记本 ${store.state.notebooks.length + 1}`;
+  const input = window.prompt("请输入新笔记本名称（如：英语阅读、高数错题）", defaultName);
+  if (input === null) return;
+  const cleanName = input.trim().slice(0, 24);
+  if (!cleanName) {
+    showToast("笔记本名称不能为空", "info");
+    return;
+  }
+
+  commitPendingTextHistory();
+  commitPendingNudgeHistory();
+  closeInlineEditor(true);
+  await flushSaveCurrentNotebookNow();
+
+  const newId = `nb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+  const nextList = [
+    ...store.state.notebooks,
+    { id: newId, name: cleanName, updatedAt: Date.now(), pageCount: 0 },
+  ];
+  await saveNotebooksIndex(nextList, newId);
+  store.setNotebooksMeta(nextList, newId);
+  pageFileMap.clear();
+  store.clearNotebook();
+  showToast(`已新建并切换到笔记本「${cleanName}」`, "success", 2600);
+}
+
+/** V1.6.0 重命名当前笔记本 */
+async function handleRenameNotebook() {
+  if (store.state.isLoading) return;
+  const activeId = store.state.activeNotebookId;
+  const current = store.state.notebooks.find((n) => n.id === activeId);
+  if (!current) return;
+  const input = window.prompt("重命名当前笔记本", current.name);
+  if (input === null) return;
+  const cleanName = input.trim().slice(0, 24);
+  if (!cleanName || cleanName === current.name) return;
+
+  store.setActiveNotebookMeta(activeId, { name: cleanName });
+  await saveNotebooksIndex(store.state.notebooks, activeId);
+  showToast(`已重命名为「${cleanName}」`, "success", 2200);
+}
+
+/** V1.6.0 删除当前笔记本（至少保留 1 本） */
+async function handleDeleteNotebook() {
+  if (store.state.isLoading) return;
+  if (store.state.notebooks.length <= 1) {
+    showToast("至少保留 1 个笔记本", "info");
+    return;
+  }
+  const activeId = store.state.activeNotebookId;
+  const current = store.state.notebooks.find((n) => n.id === activeId);
+  if (!window.confirm(`确定要删除笔记本「${current?.name || activeId}」及其全部本地缓存页面吗？此操作不可撤销。`)) {
+    return;
+  }
+
+  commitPendingTextHistory();
+  commitPendingNudgeHistory();
+  closeInlineEditor(false);
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+
+  const nextIndex = await deleteNotebookById(activeId);
+  store.setNotebooksMeta(nextIndex.notebooks, nextIndex.activeNotebookId);
+  pageFileMap.clear();
+  const nextData = await loadNotebookById(nextIndex.activeNotebookId);
+  if (nextData && Array.isArray(nextData.pages) && nextData.pages.length > 0) {
+    store.hydrateNotebook(nextData);
+  } else {
+    store.clearNotebook();
+  }
+  showToast(`已删除「${current?.name || "旧笔记本"}」`, "info", 2800);
+}
+
+// ==================== V1.6.0 导出预览与高清/轻量双画质弹窗 ====================
+function buildCurrentPageExportSource() {
+  const activePage = store.getActivePage();
+  if (!activePage || !store.state.image) return null;
+  return {
+    ...activePage,
+    imageUrl: dom.noteImage.src || activePage.imageUrl || activePage.imageDataUrl,
+    imageWidth: dom.noteImage.naturalWidth || store.state.image.width,
+    imageHeight: dom.noteImage.naturalHeight || store.state.image.height,
+    annotations: store.state.annotations,
+    freehandStrokes: store.state.freehandStrokes,
+    visibleLayers: store.state.visibleLayers,
+  };
+}
+
+function revokeExportPreviewUrl() {
+  if (exportPreviewObjectUrl) {
+    try {
+      URL.revokeObjectURL(exportPreviewObjectUrl);
+    } catch {
+      // 忽略释放异常
+    }
+    exportPreviewObjectUrl = "";
+  }
+}
+
+function closeExportPreviewModal() {
+  exportPreviewSeq += 1;
+  dom.exportPreviewModal.classList.add("hidden");
+  revokeExportPreviewUrl();
+  exportPreviewLastResult = null;
+}
+
+async function refreshExportPreview() {
+  const pageSource = buildCurrentPageExportSource();
+  if (!pageSource) return;
+
+  const mySeq = ++exportPreviewSeq;
+  const qualityKey = dom.selectExportQuality.value;
+  const contentKey = dom.selectExportContent.value;
+  const includeBase = contentKey !== "overlay";
+  const isLiteJpeg = qualityKey === "lite_jpeg" && includeBase;
+  const format = isLiteJpeg ? "jpeg" : "png";
+  const maxSide = isLiteJpeg ? 1600 : 0;
+  const showArrows = Boolean(dom.chkExportArrows.checked);
+
+  dom.exportPreviewMeta.textContent = "正在渲染实时预览…";
+  dom.btnPreviewCopy.disabled = true;
+  dom.btnPreviewDownload.disabled = true;
+
+  try {
+    const res = await renderPageToBlob(pageSource, {
+      includeBase,
+      format,
+      maxSide,
+      quality: 0.88,
+      fontPreset: store.state.fontPreset,
+      showArrows,
+      compareOriginal: false,
+    });
+    if (mySeq !== exportPreviewSeq) return;
+
+    revokeExportPreviewUrl();
+    exportPreviewObjectUrl = URL.createObjectURL(res.blob);
+    exportPreviewLastResult = { ...res, includeBase, showArrows };
+    dom.exportPreviewImg.src = exportPreviewObjectUrl;
+
+    const qualityLabel =
+      !includeBase
+        ? "透明纯批注层 PNG"
+        : isLiteJpeg
+          ? "轻量分享 JPEG"
+          : "原图高清 PNG";
+    dom.exportPreviewMeta.textContent = `${res.width}×${res.height} · ${formatBytes(res.blob.size)} · ${qualityLabel}（${res.drawnCount} 项可见）`;
+    dom.btnPreviewCopy.disabled = false;
+    dom.btnPreviewDownload.disabled = false;
+  } catch (err) {
+    if (mySeq !== exportPreviewSeq) return;
+    dom.exportPreviewMeta.textContent = err.message || "生成预览失败";
+  }
+}
+
+function openExportPreviewModal() {
+  if (!store.state.image) {
+    showToast("请先上传笔记图片", "info");
+    return;
+  }
+  closeAllDropdowns();
+  closeContextMenu();
+  commitPendingTextHistory();
+  commitPendingNudgeHistory();
+  closeInlineEditor(true);
+
+  dom.chkExportArrows.checked = Boolean(store.state.showArrows);
+  dom.exportPreviewModal.classList.remove("hidden");
+  refreshExportPreview();
 }
 
 // ==================== 三阶段分析进度条控制 ====================
@@ -2140,6 +2420,8 @@ function syncToolbarState(state) {
   dom.btnCropPage.disabled = !hasImage || state.isLoading;
   dom.btnAddAnnotation.disabled = !hasImage || state.isLoading;
   dom.btnRelayout.disabled = !hasImage || !hasAnnotations || state.isLoading;
+  dom.btnCopyMerged.disabled = !hasImage || state.isLoading;
+  dom.btnExportPreview.disabled = !hasImage || state.isLoading;
   dom.btnExportMerged.disabled = !hasImage || state.isLoading;
   dom.btnExportOverlay.disabled = !hasImage || state.isLoading;
   dom.btnCopyTransparent.disabled = !hasImage || state.isLoading;
@@ -2165,6 +2447,11 @@ function syncToolbarState(state) {
   dom.btnToolPen.disabled = !hasImage || state.isLoading || state.clozeMode;
   dom.btnToolHighlighter.disabled = !hasImage || state.isLoading || state.clozeMode;
   dom.btnToolEraser.disabled = !hasImage || state.isLoading || state.clozeMode;
+
+  // V1.6.0 同步自由笔 3 档粗细圆点高亮态
+  dom.btnStrokeThin.classList.toggle("is-active", state.drawWidthLevel === "thin");
+  dom.btnStrokeMedium.classList.toggle("is-active", state.drawWidthLevel === "medium");
+  dom.btnStrokeThick.classList.toggle("is-active", state.drawWidthLevel === "thick");
 
   dom.btnCompareOriginal.classList.toggle("is-active", state.compareOriginal);
   dom.btnClozeMode.classList.toggle("is-active", Boolean(state.clozeMode));
@@ -2532,9 +2819,15 @@ store.subscribe((state, reason) => {
     );
   }
 
+  if (reason === "notebooks") {
+    syncNotebookSwitcher(state);
+    return;
+  }
+
   if (reason === "page" || reason === "notebook") {
     syncActivePageStage(state, { refit: true });
     syncPagesSidebar(state);
+    syncNotebookSwitcher(state);
     if (state.image) {
       renderer.render(state);
     }
@@ -2707,9 +3000,18 @@ function bindEvents() {
     closeInlineEditor(false);
     pageFileMap.clear();
     store.clearNotebook();
-    await clearNotebookDB();
+    await clearNotebookDB(store.state.activeNotebookId);
+    store.setActiveNotebookMeta(store.state.activeNotebookId, { pageCount: 0 });
     showToast("已清空当前笔记本，随时可开启新笔记", "info");
   });
+
+  // V1.6.0 左侧学科多笔记本切换 / 新建 / 重命名 / 删除
+  dom.selectNotebook.addEventListener("change", () => {
+    handleSwitchNotebook(dom.selectNotebook.value);
+  });
+  dom.btnNotebookAdd.addEventListener("click", handleCreateNotebook);
+  dom.btnNotebookRename.addEventListener("click", handleRenameNotebook);
+  dom.btnNotebookDelete.addEventListener("click", handleDeleteNotebook);
 
   // V3.0 顶栏「导出 ▾」与「工程 ▾」下拉菜单交互
   dom.btnExportMenu.addEventListener("click", (evt) => {
@@ -3030,6 +3332,13 @@ function bindEvents() {
     store.setDrawCategory(dom.selectDrawCategory.value);
   });
 
+  // V1.6.0 自由笔 3 档粗细按钮组
+  [dom.btnStrokeThin, dom.btnStrokeMedium, dom.btnStrokeThick].forEach((btn) => {
+    btn.addEventListener("click", () => {
+      store.setDrawWidthLevel(btn.dataset.width);
+    });
+  });
+
   // 一键取消正在进行的分析请求（AbortController）
   dom.btnCancelAnalyze.addEventListener("click", () => {
     if (activeAnalyzeController) {
@@ -3097,6 +3406,78 @@ function bindEvents() {
   dom.btnAddAnnotation.addEventListener("click", handleAddManualAnnotation);
   dom.btnRelayout.addEventListener("click", handleSmartRelayout);
 
+  // V1.6.0 一键复制带批注合成图 & 导出预览与画质弹窗
+  dom.btnCopyMerged.addEventListener("click", async () => {
+    const pageSource = buildCurrentPageExportSource();
+    if (!pageSource) {
+      showToast("请先上传笔记图片", "info");
+      return;
+    }
+    try {
+      const { width, height, drawnCount } = await copyMergedPngToClipboard(pageSource, {
+        fontPreset: store.state.fontPreset,
+        showArrows: Boolean(store.state.showArrows),
+        compareOriginal: store.state.compareOriginal,
+      });
+      showToast(
+        `已复制带批注合成图到剪贴板（${drawnCount} 项可见，${width}×${height}），可直接粘贴到微信/Word`,
+        "success",
+        3800
+      );
+    } catch (err) {
+      showToast(err.message || "复制合成图失败", "error", 4800);
+    }
+  });
+
+  dom.btnExportPreview.addEventListener("click", openExportPreviewModal);
+  dom.btnCloseExportPreview.addEventListener("click", closeExportPreviewModal);
+  dom.exportPreviewModal.addEventListener("click", (evt) => {
+    if (evt.target === dom.exportPreviewModal) {
+      closeExportPreviewModal();
+    }
+  });
+  dom.selectExportQuality.addEventListener("change", refreshExportPreview);
+  dom.selectExportContent.addEventListener("change", refreshExportPreview);
+  dom.chkExportArrows.addEventListener("change", refreshExportPreview);
+
+  dom.btnPreviewCopy.addEventListener("click", async () => {
+    const pageSource = buildCurrentPageExportSource();
+    if (!pageSource) return;
+    const includeBase = dom.selectExportContent.value !== "overlay";
+    const showArrows = Boolean(dom.chkExportArrows.checked);
+    try {
+      if (includeBase) {
+        const { width, height } = await copyMergedPngToClipboard(pageSource, {
+          fontPreset: store.state.fontPreset,
+          showArrows,
+          compareOriginal: false,
+        });
+        showToast(`已复制合成图到剪贴板（${width}×${height}），可直接 Ctrl+V 分享`, "success", 3400);
+      } else {
+        const res = await renderPageToBlob(pageSource, {
+          includeBase: false,
+          format: "png",
+          fontPreset: store.state.fontPreset,
+          showArrows,
+          compareOriginal: false,
+        });
+        if (!navigator.clipboard?.write || typeof window.ClipboardItem !== "function") {
+          throw new Error("当前浏览器不支持直接复制透明 PNG，请点击「下载图片」");
+        }
+        await navigator.clipboard.write([new window.ClipboardItem({ "image/png": res.blob })]);
+        showToast(`已复制透明批注层到剪贴板（${res.width}×${res.height}）`, "success", 3200);
+      }
+    } catch (err) {
+      showToast(err.message || "复制图片到剪贴板失败", "error", 4600);
+    }
+  });
+
+  dom.btnPreviewDownload.addEventListener("click", () => {
+    if (!exportPreviewLastResult?.blob) return;
+    triggerBlobDownload(exportPreviewLastResult.blob, exportPreviewLastResult.filename);
+    showToast(`已下载 ${exportPreviewLastResult.filename}`, "success", 2800);
+  });
+
   // 单页 PNG 导出与一键复制透明层
   dom.btnExportMerged.addEventListener("click", async () => {
     try {
@@ -3153,7 +3534,8 @@ function bindEvents() {
         reviewCenter.isOpen() ||
         !dom.mobileSyncModal.classList.contains("hidden") ||
         !dom.backupModal.classList.contains("hidden") ||
-        !dom.shortcutsModal.classList.contains("hidden")
+        !dom.shortcutsModal.classList.contains("hidden") ||
+        !dom.exportPreviewModal.classList.contains("hidden")
       ) {
         return;
       }
@@ -3797,6 +4179,10 @@ function bindEvents() {
         closeShortcutsModal();
         return;
       }
+      if (!dom.exportPreviewModal.classList.contains("hidden")) {
+        closeExportPreviewModal();
+        return;
+      }
       if (store.state.clozeMode) {
         store.setClozeMode(false);
         return;
@@ -3811,6 +4197,7 @@ function bindEvents() {
       reviewCenter.isOpen() ||
       !dom.backupModal.classList.contains("hidden") ||
       !dom.mobileSyncModal.classList.contains("hidden") ||
+      !dom.exportPreviewModal.classList.contains("hidden") ||
       isTypingElement(document.activeElement)
     ) {
       return;
@@ -3999,13 +4386,14 @@ async function init() {
   );
   bindEvents();
   syncToolbarState(store.state);
+  syncNotebookSwitcher(store.state);
   syncPagesSidebar(store.state);
   syncInspector(store.state);
 
-  // 并行执行后端健康检查与 IndexedDB 本地笔记恢复
-  const [healthResult, savedNotebook] = await Promise.allSettled([
+  // 并行执行后端健康检查与 IndexedDB 多本索引迁移（兼容老单本自动无损迁入默认本）
+  const [healthResult, notebooksMetaResult] = await Promise.allSettled([
     apiGetHealth(),
-    loadNotebookFromDB(),
+    listNotebooksMeta(),
   ]);
 
   if (healthResult.status === "fulfilled" && healthResult.value) {
@@ -4027,15 +4415,29 @@ async function init() {
     store.setHealthInfo({ connected: false, mode: "mock" });
   }
 
-  if (savedNotebook.status === "fulfilled" && savedNotebook.value) {
-    const restored = store.hydrateNotebook(savedNotebook.value);
-    if (restored) {
-      showToast(
-        `已从本地自动恢复上次的 ${savedNotebook.value.pages.length} 页笔记`,
-        "info",
-        3600
-      );
+  let activeNbId = "nb_default";
+  if (notebooksMetaResult.status === "fulfilled" && notebooksMetaResult.value) {
+    const meta = notebooksMetaResult.value;
+    activeNbId = meta.activeNotebookId || "nb_default";
+    store.setNotebooksMeta(meta.notebooks, activeNbId);
+  }
+
+  try {
+    const savedNotebook = await loadNotebookById(activeNbId);
+    if (savedNotebook) {
+      const restored = store.hydrateNotebook(savedNotebook);
+      if (restored) {
+        store.setActiveNotebookMeta(activeNbId, { pageCount: savedNotebook.pages.length });
+        const activeMeta = store.state.notebooks.find((n) => n.id === activeNbId);
+        showToast(
+          `已从「${activeMeta?.name || "默认笔记本"}」自动恢复 ${savedNotebook.pages.length} 页笔记`,
+          "info",
+          3600
+        );
+      }
     }
+  } catch {
+    // 无痕或存储异常时静默保持空态
   }
 }
 

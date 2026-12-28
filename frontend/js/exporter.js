@@ -149,39 +149,44 @@ function drawPageAnnotationsOnCanvas(
   return drawnCount;
 }
 
-/** 将 Canvas 转为 PNG Blob */
-function canvasToPngBlob(canvas) {
+/** 将 Canvas 转为指定格式的 Blob（支持 image/png 与 image/jpeg） */
+function canvasToBlob(canvas, mimeType = "image/png", quality = 1.0) {
   return new Promise((resolve, reject) => {
     if (typeof canvas.toBlob === "function") {
       canvas.toBlob(
         (blob) => {
           if (!blob) {
-            reject(new Error("生成 PNG 数据失败"));
+            reject(new Error("生成导出图片数据失败"));
             return;
           }
           resolve(blob);
         },
-        "image/png",
-        1.0
+        mimeType,
+        quality
       );
       return;
     }
     try {
-      const dataUrl = canvas.toDataURL("image/png");
+      const dataUrl = canvas.toDataURL(mimeType, quality);
       const binary = atob(dataUrl.split(",")[1]);
       const arr = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) {
         arr[i] = binary.charCodeAt(i);
       }
-      resolve(new Blob([arr], { type: "image/png" }));
+      resolve(new Blob([arr], { type: mimeType }));
     } catch (err) {
       reject(err);
     }
   });
 }
 
+/** 将 Canvas 转为 PNG Blob */
+function canvasToPngBlob(canvas) {
+  return canvasToBlob(canvas, "image/png", 1.0);
+}
+
 /** 触发任意 Blob 下载 */
-function triggerBlobDownload(blob, filename) {
+export function triggerBlobDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
@@ -210,6 +215,112 @@ function buildOverlayCanvas(state, imgElement) {
   });
 
   return { canvas, width, height, drawnCount };
+}
+
+/**
+ * V1.6.0 通用离屏单页渲染为 Blob（支持原图高清 PNG 与轻量 1600px JPEG，供预览弹窗、下载与剪贴板复用）
+ */
+export async function renderPageToBlob(
+  page,
+  {
+    includeBase = true,
+    format = "png",
+    maxSide = 0,
+    quality = 0.88,
+    fontPreset = "kaiti",
+    showArrows = false,
+    compareOriginal = false,
+  } = {}
+) {
+  if (!page) {
+    throw new Error("请先上传笔记图片");
+  }
+
+  const imgSrc = page.imageUrl || page.imageDataUrl || page.image?.objectUrl || "";
+  let img = null;
+  let natW = page.imageWidth || page.image?.width || 1200;
+  let natH = page.imageHeight || page.image?.height || 1600;
+
+  if (includeBase || imgSrc) {
+    img = await loadImageElement(imgSrc);
+    natW = img.naturalWidth || natW;
+    natH = img.naturalHeight || natH;
+  }
+
+  const isJpeg = format === "jpeg" || format === "jpg";
+  const mimeType = isJpeg ? "image/jpeg" : "image/png";
+  const effectiveMaxSide = Number(maxSide) > 0 ? Number(maxSide) : 0;
+  const longEdge = Math.max(natW, natH);
+  const ratio = effectiveMaxSide && longEdge > effectiveMaxSide ? effectiveMaxSide / longEdge : 1;
+  const width = Math.max(1, Math.round(natW * ratio));
+  const height = Math.max(1, Math.round(natH * ratio));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+
+  if (isJpeg) {
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, width, height);
+  } else {
+    ctx.clearRect(0, 0, width, height);
+  }
+
+  if (includeBase && img) {
+    ctx.drawImage(img, 0, 0, width, height);
+  }
+
+  const drawnCount = drawPageAnnotationsOnCanvas(ctx, page, width, height, {
+    fontPreset,
+    transparentBg: !includeBase && !isJpeg,
+    compareOriginal,
+    showArrows: Boolean(showArrows),
+  });
+
+  const blob = await canvasToBlob(canvas, mimeType, isJpeg ? quality : 1.0);
+  const ext = isJpeg ? "jpg" : "png";
+  const filename = includeBase
+    ? `墨伴_批注合成.${ext}`
+    : `墨伴_纯批注层.${ext}`;
+
+  return { blob, width, height, drawnCount, mimeType, filename };
+}
+
+/**
+ * V1.6.0 一键复制带批注完整合成图 PNG 到系统剪贴板（可直接粘贴到微信/QQ/Word/Notion）
+ */
+export async function copyMergedPngToClipboard(
+  page,
+  { fontPreset = "kaiti", showArrows = false, compareOriginal = false } = {}
+) {
+  if (!page) {
+    throw new Error("请先上传笔记图片");
+  }
+  if (
+    !navigator.clipboard ||
+    typeof navigator.clipboard.write !== "function" ||
+    typeof window.ClipboardItem !== "function"
+  ) {
+    throw new Error("当前浏览器环境不支持直接复制合成图，请使用「导出预览与画质」或「导出合成图 PNG」下载");
+  }
+
+  const { blob, width, height, drawnCount } = await renderPageToBlob(page, {
+    includeBase: true,
+    format: "png",
+    maxSide: 0,
+    fontPreset,
+    showArrows,
+    compareOriginal,
+  });
+
+  try {
+    await navigator.clipboard.write([new window.ClipboardItem({ "image/png": blob })]);
+  } catch {
+    throw new Error("剪贴板写入被拒绝（请确认在 localhost / HTTPS 页面操作），可点击「下载图片」保存使用");
+  }
+
+  return { width, height, drawnCount };
 }
 
 /**

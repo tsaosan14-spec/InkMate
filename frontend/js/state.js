@@ -48,6 +48,13 @@ export const DEFAULT_FONT_SIZE = 22;
 export const MIN_FONT_SIZE = 14;
 export const MAX_FONT_SIZE = 36;
 
+// V1.6.0 自由手绘笔 3 档粗细配置（钢笔 / 荧光笔）
+export const DRAW_WIDTH_LEVELS = {
+  thin: { label: "细", pen: 2.0, highlighter: 10 },
+  medium: { label: "中", pen: 3.0, highlighter: 15 },
+  thick: { label: "粗", pen: 4.6, highlighter: 22 },
+};
+
 // 纯本地系统字体预设（零外链，SVG 预览与高清 Canvas 导出共用）
 export const FONT_PRESETS = {
   kaiti: {
@@ -289,11 +296,23 @@ class AppStore {
       showArrows: false, // 默认彻底隐藏碍眼引导箭头，用户可通过顶部小开关按需开启
       activeTool: "select", // select | region | crop | pen | highlighter | eraser
       drawCategory: "correction",
+      drawWidthLevel: "medium", // V1.6.0 自由手绘笔 3 档粗细：thin | medium | thick
       subjects: {},
       styles: {},
       lastRunModel: "",
       backendConnected: false,
       categories: deepClone(DEFAULT_CATEGORIES),
+
+      // V1.6.0 左侧学科多笔记本列表与当前激活本 ID
+      notebooks: [
+        {
+          id: "nb_default",
+          name: "默认笔记本",
+          updatedAt: Date.now(),
+          pageCount: 0,
+        },
+      ],
+      activeNotebookId: "nb_default",
 
       // V2.3 AI 调用耗时与 Token 透明统计
       usageStats: {
@@ -583,6 +602,55 @@ class AppStore {
     if (!this.state.categories[category]) return;
     this.state.drawCategory = category;
     this.notify("tool");
+  }
+
+  /** V1.6.0 切换自由手绘笔 3 档粗细：thin | medium | thick */
+  setDrawWidthLevel(level) {
+    if (!DRAW_WIDTH_LEVELS[level]) return;
+    if (this.state.drawWidthLevel === level) return;
+    this.state.drawWidthLevel = level;
+    this.notify("tool");
+  }
+
+  /** V1.6.0 同步多笔记本元数据列表与当前激活笔记本 ID */
+  setNotebooksMeta(notebooks, activeNotebookId) {
+    if (Array.isArray(notebooks) && notebooks.length > 0) {
+      this.state.notebooks = notebooks.map((item) => ({
+        id: String(item.id),
+        name: String(item.name || "未命名笔记本").trim().slice(0, 24) || "未命名笔记本",
+        updatedAt: Number(item.updatedAt) || Date.now(),
+        pageCount: Math.max(0, Number(item.pageCount) || 0),
+      }));
+    }
+    if (activeNotebookId && this.state.notebooks.some((n) => n.id === activeNotebookId)) {
+      this.state.activeNotebookId = activeNotebookId;
+    } else if (this.state.notebooks.length > 0) {
+      this.state.activeNotebookId = this.state.notebooks[0].id;
+    }
+    this.notify("notebooks");
+  }
+
+  /** V1.6.0 更新指定笔记本的名称/页数/时间戳元数据 */
+  setActiveNotebookMeta(notebookId, patch = {}) {
+    const id = String(notebookId || this.state.activeNotebookId || "nb_default");
+    const idx = this.state.notebooks.findIndex((n) => n.id === id);
+    if (idx === -1) return false;
+    const prev = this.state.notebooks[idx];
+    this.state.notebooks[idx] = {
+      ...prev,
+      ...patch,
+      name:
+        patch.name !== undefined
+          ? String(patch.name).trim().slice(0, 24) || prev.name
+          : prev.name,
+      pageCount:
+        patch.pageCount !== undefined
+          ? Math.max(0, Number(patch.pageCount) || 0)
+          : prev.pageCount,
+      updatedAt: Number(patch.updatedAt) || Date.now(),
+    };
+    this.notify("notebooks");
+    return true;
   }
 
   /** 设置学科预设 */
