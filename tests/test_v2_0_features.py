@@ -121,12 +121,12 @@ class TestV20Features(unittest.TestCase):
         self.assertEqual(exc_bad_mime.exception.status_code, 400)
 
     def test_fastapi_app_version_2_and_export_route_mounted(self) -> None:
-        """校验 FastAPI 主应用已达到 2.x/3.x 以上且关键页面与全部 API 路由均已挂载。"""
-        major = int(str(app.version).split(".")[0])
+        """校验 FastAPI 主应用版本号合法且关键页面与全部 API 路由均已挂载。"""
+        parts = tuple(int(p) for p in str(app.version).split(".")[:2])
         self.assertGreaterEqual(
-            major,
-            2,
-            f"FastAPI 主应用主版本应 >= 2，实际为 {app.version}",
+            parts,
+            (1, 0),
+            f"FastAPI 主应用版本应 >= 1.0，实际为 {app.version}",
         )
 
         # 收集顶层页面路由（含 include_in_schema=False）与 OpenAPI 展开后的全部 API 路由

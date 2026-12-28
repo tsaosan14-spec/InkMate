@@ -1,5 +1,6 @@
 # 本地环境与密钥文件（严禁提交到版本库）
 .env
+.env.local
 .env.*
 !.env.example
 

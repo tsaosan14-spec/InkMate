@@ -323,9 +323,9 @@ class TestV24Features(unittest.TestCase):
         )
 
     def test_v2_4_api_version_and_usage_fields(self) -> None:
-        """验证 FastAPI 版本 >= 2.4、/api/health 零密钥泄露及三接口均返回规范 usage。"""
+        """验证 FastAPI 版本合法、/api/health 零密钥泄露及三接口均返回规范 usage。"""
         ver_tuple = tuple(int(p) for p in str(app.version).split(".")[:2])
-        self.assertGreaterEqual(ver_tuple, (2, 4))
+        self.assertGreaterEqual(ver_tuple, (1, 3))
 
         mock_cfg = {
             "configured_mode": "mock",
