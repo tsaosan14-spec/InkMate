@@ -2727,6 +2727,302 @@ body {
   color: var(--ink-muted);
 }
 
+/* ==================== V1.4.0 极致交互：悬浮微工具条、迷你小地图、呼吸脉冲光环与快捷键速查 ==================== */
+.floating-ann-bar {
+  position: absolute;
+  z-index: 36;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: rgba(252, 249, 243, 0.97);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 24px rgba(45, 38, 31, 0.16);
+  white-space: nowrap;
+  animation: fab-pop 0.12s ease;
+}
+
+@keyframes fab-pop {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.fab-colors {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 2px;
+}
+
+.fab-color-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 0 0 1px rgba(45, 38, 31, 0.2);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.fab-color-dot:hover {
+  transform: scale(1.16);
+}
+
+.fab-color-dot.is-active {
+  transform: scale(1.16);
+  box-shadow: 0 0 0 2px #2D261F;
+}
+
+.fab-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-soft);
+  margin: 0 1px;
+}
+
+.fab-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.fab-btn:hover {
+  background: var(--paper-hover);
+}
+
+.fab-btn.is-active {
+  background: var(--brand-soft);
+  color: var(--brand-primary);
+  font-weight: 600;
+}
+
+.fab-btn.is-danger {
+  color: var(--color-danger);
+}
+
+.fab-btn.is-danger:hover {
+  background: rgba(200, 30, 36, 0.12);
+}
+
+.fab-select {
+  height: 24px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border-soft);
+  background: #FFFFFF;
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  outline: none;
+}
+
+/* 放大局部迷你导航小地图（右下角） */
+.canvas-minimap {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  z-index: 22;
+  width: 138px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  background: rgba(252, 249, 243, 0.95);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  user-select: none;
+}
+
+.canvas-minimap.is-collapsed {
+  width: auto;
+}
+
+.canvas-minimap.is-collapsed .minimap-body {
+  display: none;
+}
+
+.minimap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.minimap-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.minimap-toggle-btn {
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: var(--paper-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 15px;
+  padding: 0;
+  cursor: pointer;
+}
+
+.minimap-toggle-btn:hover {
+  background: var(--paper-hover);
+  color: var(--ink-primary);
+}
+
+.minimap-body {
+  position: relative;
+  width: 124px;
+  height: 140px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #FFFFFF;
+  border: 1px solid var(--border-soft);
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.minimap-img {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  pointer-events: none;
+}
+
+.minimap-viewport-box {
+  position: absolute;
+  border: 2px solid var(--brand-primary);
+  background: rgba(61, 90, 88, 0.16);
+  border-radius: 3px;
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.75);
+}
+
+/* 点击列表定位时的呼吸脉冲光环 */
+.annotation-pulse-ring {
+  fill: none;
+  pointer-events: none;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: inkPulseRing 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes inkPulseRing {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.92);
+  }
+  55% {
+    opacity: 0.75;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.26);
+  }
+}
+
+/* 左下角 ? 帮助圆钮与快捷键速查单屏弹窗 */
+.btn-help-circle {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--paper-subtle);
+  color: var(--ink-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 22px;
+  text-align: center;
+  padding: 0;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.btn-help-circle:hover {
+  border-color: var(--brand-primary);
+  color: var(--brand-primary);
+  background: #FFFFFF;
+}
+
+.shortcuts-modal-card {
+  width: min(720px, 95vw);
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.shortcuts-group {
+  padding: 12px 13px;
+  border-radius: var(--radius-md);
+  background: #FFFFFF;
+  border: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shortcuts-group-title {
+  margin: 0 0 2px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--brand-primary);
+  border-bottom: 1px solid var(--border-soft);
+  padding-bottom: 6px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.shortcut-row kbd {
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--paper-subtle);
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .shortcuts-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* 批注列表 */
 .list-section {
   flex: 1;

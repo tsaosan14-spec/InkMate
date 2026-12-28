@@ -774,6 +774,7 @@ export class AnnotationRenderer {
 
     // 单一互斥交互状态机（同时仅存在一种活跃操作）
     this.interaction = null;
+    this._pulseTimer = null;
 
     this._onSvgPointerDown = this._handleSvgPointerDown.bind(this);
     this._onPointerMove = this._handlePointerMove.bind(this);
@@ -832,13 +833,81 @@ export class AnnotationRenderer {
     }
   }
 
-  /** 强制取消并清理所有临时交互节点，防止状态或预览框残留 */
+  /** 强制取消并清理所有临时交互节点与脉冲光环，防止状态或预览框残留 */
   cancelActiveInteraction() {
+    this._clearPulseRings();
     if (!this.interaction) return;
     if (this.interaction.tempEl && this.interaction.tempEl.parentNode) {
       this.interaction.tempEl.remove();
     }
+    const wasDragging = Boolean(this.interaction.moved);
     this.interaction = null;
+    if (wasDragging && this.callbacks.onInteractionActiveChange) {
+      this.callbacks.onInteractionActiveChange(false);
+    }
+  }
+
+  /** 清理所有呼吸脉冲定位光环与计时器，防止 DOM 泄漏 */
+  _clearPulseRings() {
+    if (this._pulseTimer) {
+      clearTimeout(this._pulseTimer);
+      this._pulseTimer = null;
+    }
+    const overlay = this.svg.querySelector('g[data-overlay="interaction"]');
+    if (overlay) {
+      overlay.querySelectorAll(".annotation-pulse-ring").forEach((el) => el.remove());
+    }
+  }
+
+  /**
+   * V1.4.0 点击右侧列表后，在对应批注锚点与文字区渲染柔和呼吸脉冲光环（1.05s 后自动清理）
+   */
+  pulseHighlightAnnotation(id) {
+    if (!id || !this.lastState) return;
+    const ann = (this.lastState.annotations || []).find((a) => a.id === id);
+    if (!ann) return;
+
+    this._clearPulseRings();
+    const layers = this._ensureLayers();
+    const scale = getRenderScale(this.width, this.height);
+    const pad = 8 * scale;
+
+    // 1. 锚点区域呼吸脉冲环
+    const ax = ann.anchor.x * this.width - pad;
+    const ay = ann.anchor.y * this.height - pad;
+    const aw = ann.anchor.w * this.width + pad * 2;
+    const ah = ann.anchor.h * this.height + pad * 2;
+    const anchorRing = createSvgEl("rect", {
+      class: "annotation-pulse-ring",
+      x: ax.toFixed(2),
+      y: ay.toFixed(2),
+      width: aw.toFixed(2),
+      height: ah.toFixed(2),
+      rx: (8 * scale).toFixed(2),
+      ry: (8 * scale).toFixed(2),
+      stroke: ann.color,
+      "stroke-width": Math.max(3, 3.6 * scale).toFixed(2),
+    });
+    layers._overlay.appendChild(anchorRing);
+
+    // 2. 批注文字区同步呼吸脉冲环
+    const layout = layoutWrappedText(ann, this.width, this.height, this.fontFamily);
+    const boxRing = createSvgEl("rect", {
+      class: "annotation-pulse-ring",
+      x: (layout.boxX - pad * 0.7).toFixed(2),
+      y: (layout.boxY - pad * 0.7).toFixed(2),
+      width: (layout.boxW + pad * 1.4).toFixed(2),
+      height: (layout.boxH + pad * 1.4).toFixed(2),
+      rx: (layout.cornerRadius + 4 * scale).toFixed(2),
+      ry: (layout.cornerRadius + 4 * scale).toFixed(2),
+      stroke: ann.color,
+      "stroke-width": Math.max(2.6, 3.0 * scale).toFixed(2),
+    });
+    layers._overlay.appendChild(boxRing);
+
+    this._pulseTimer = setTimeout(() => {
+      this._clearPulseRings();
+    }, 1100);
   }
 
   /** 确保 4 个独立颜色图层与顶部临时交互层按固定顺序存在 */
@@ -1600,10 +1669,15 @@ export class AnnotationRenderer {
       return;
     }
 
-    // 以下三种均为 select 模式下的拖拽（文字框/锚点平移/锚点缩放）
+    // 以下四种均为 select 模式下的拖拽（文字框移动/文字框拉伸/锚点平移/锚点缩放）
     const screenDist = Math.hypot(evt.clientX - ds.startClientX, evt.clientY - ds.startClientY);
     if (!ds.moved && screenDist < 3) return;
-    ds.moved = true;
+    if (!ds.moved) {
+      ds.moved = true;
+      if (this.callbacks.onInteractionActiveChange) {
+        this.callbacks.onInteractionActiveChange(true);
+      }
+    }
 
     const deltaNormX = (nowPt.x - ds.startSvgPt.x) / this.width;
     const deltaNormY = (nowPt.y - ds.startSvgPt.y) / this.height;
@@ -1776,6 +1850,10 @@ export class AnnotationRenderer {
     }
 
     if (!ds.moved) return;
+
+    if (this.callbacks.onInteractionActiveChange) {
+      this.callbacks.onInteractionActiveChange(false);
+    }
 
     if (ds.mode === "move-anchor" || ds.mode === "resize-anchor") {
       if (this.callbacks.onAnchorChange) {

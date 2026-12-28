@@ -459,6 +459,23 @@ class TestContracts(unittest.TestCase):
             "prop-mastery-group",
             "chk-only-unmastered",
             "context-menu",
+            "floating-ann-bar",
+            "fab-font-dec",
+            "fab-font-inc",
+            "fab-mark-type",
+            "fab-followup",
+            "fab-speak",
+            "fab-copy",
+            "fab-toggle-visible",
+            "fab-delete",
+            "canvas-minimap",
+            "btn-minimap-toggle",
+            "minimap-body",
+            "minimap-img",
+            "minimap-viewport-box",
+            "btn-shortcuts-help",
+            "shortcuts-modal",
+            "btn-close-shortcuts",
         ):
             self.assertIn(required_id, html_ids, f"index.html 缺少关键控件 ID: #{required_id}")
 
@@ -538,9 +555,21 @@ class TestContracts(unittest.TestCase):
         self.assertIn("exportNotebookMarkdownFile", review_text)
         self.assertIn("cloze-mask-group", renderer_text)
         self.assertIn("onContextMenu", renderer_text)
+        self.assertIn("pulseHighlightAnnotation", renderer_text)
+        self.assertIn("annotation-pulse-ring", renderer_text)
+        self.assertIn("onInteractionActiveChange", renderer_text)
         self.assertIn("openContextMenu", app_text)
         self.assertIn("closeAllDropdowns", app_text)
         self.assertIn(".cloze-mask-group", app_text)
+        self.assertIn("syncFloatingAnnBar", app_text)
+        self.assertIn('el.querySelector(".annotation-box-bg")', app_text)
+        self.assertNotIn(".annotation-text-hit", app_text, "悬浮微工具条不得引用不存在的 .annotation-text-hit")
+        self.assertIn("syncMinimap", app_text)
+        self.assertIn("zoomToAtPoint", app_text)
+        self.assertIn('addEventListener("paste"', app_text)
+        self.assertIn("clipboardData.files", app_text)
+        self.assertIn("toggleShortcutsModal", app_text)
+        self.assertIn("inkPulseRing", css_text)
         self.assertIn("pageSummary", state_text)
         self.assertIn("normalizeTags", state_text)
         self.assertIn("clozeMode", state_text)

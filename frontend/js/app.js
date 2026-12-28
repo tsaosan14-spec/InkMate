@@ -9,6 +9,8 @@ import {
   CATEGORY_ORDER,
   DEFAULT_FONT_SIZE,
   MARK_TYPE_LABELS,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
   clamp,
   getFontFamilyByPreset,
   normalizeTags,
@@ -112,6 +114,16 @@ const dom = {
   splitCompareHandle: document.getElementById("split-compare-handle"),
   inlineEditorOverlay: document.getElementById("inline-editor-overlay"),
   inlineEditorTextarea: document.getElementById("inline-editor-textarea"),
+  // V1.4.0 选中批注就地悬浮微工具条
+  floatingAnnBar: document.getElementById("floating-ann-bar"),
+  fabFontDec: document.getElementById("fab-font-dec"),
+  fabFontInc: document.getElementById("fab-font-inc"),
+  fabMarkType: document.getElementById("fab-mark-type"),
+  fabFollowup: document.getElementById("fab-followup"),
+  fabSpeak: document.getElementById("fab-speak"),
+  fabCopy: document.getElementById("fab-copy"),
+  fabToggleVisible: document.getElementById("fab-toggle-visible"),
+  fabDelete: document.getElementById("fab-delete"),
   compareBanner: document.getElementById("compare-banner"),
   clozeBanner: document.getElementById("cloze-banner"),
   clozeProgressText: document.getElementById("cloze-progress-text"),
@@ -130,6 +142,16 @@ const dom = {
   btnZoomIn: document.getElementById("btn-zoom-in"),
   btnZoomFit: document.getElementById("btn-zoom-fit"),
   usagePill: document.getElementById("usage-pill"),
+  btnShortcutsHelp: document.getElementById("btn-shortcuts-help"),
+
+  // V1.4.0 放大迷你导航小地图与快捷键速查弹窗
+  canvasMinimap: document.getElementById("canvas-minimap"),
+  btnMinimapToggle: document.getElementById("btn-minimap-toggle"),
+  minimapBody: document.getElementById("minimap-body"),
+  minimapImg: document.getElementById("minimap-img"),
+  minimapViewportBox: document.getElementById("minimap-viewport-box"),
+  shortcutsModal: document.getElementById("shortcuts-modal"),
+  btnCloseShortcuts: document.getElementById("btn-close-shortcuts"),
 
   inspectorPanel: document.getElementById("inspector-panel"),
   totalCountBadge: document.getElementById("total-count-badge"),
@@ -393,6 +415,11 @@ let isDraggingSplitBar = false;
 let globalSearchQuery = "";
 let activeTagFilter = ""; // V3.0 跨页考点标签筛选
 let contextMenuTargetId = null;
+// V1.4.0 悬浮微工具条与迷你小地图状态
+let isRendererDragging = false;
+let isDraggingMinimap = false;
+let isMinimapCollapsed = false;
+let stageOverlaySyncRaf = null;
 
 const reviewCenter = new ReviewCenterController(dom, {
   onToast: showToast,
@@ -455,6 +482,10 @@ const renderer = new AnnotationRenderer(dom.annotationSvg, {
   },
   onFreehandErase(erasedIds) {
     store.removeFreehandStrokes(erasedIds);
+  },
+  onInteractionActiveChange(active) {
+    isRendererDragging = Boolean(active);
+    syncFloatingAnnBar();
   },
 });
 
@@ -534,6 +565,7 @@ function openInlineEditor(id, targetScreenRect) {
   dom.inlineEditorTextarea.value = ann.text;
   dom.inlineEditorTextarea.focus();
   dom.inlineEditorTextarea.select();
+  syncFloatingAnnBar();
 }
 
 function closeInlineEditor(saveChanges) {
@@ -549,6 +581,7 @@ function closeInlineEditor(saveChanges) {
       store.updateAnnotation(targetId, { text: nextText }, { recordHistory: true });
     }
   }
+  scheduleStageOverlaySync();
 }
 
 // ==================== 防抖压栈（文本框 & 方向键微调） ====================
@@ -576,7 +609,38 @@ function commitPendingNudgeHistory() {
   }
 }
 
-// ==================== 画布尺寸与缩放适配 ====================
+// ==================== 画布尺寸、缩放适配与 V1.4.0 悬浮微工具条 / 小地图同步 ====================
+function computeFitZoom() {
+  const { image } = store.state;
+  if (!image || !image.width || !image.height) return 1;
+  const rect = dom.canvasViewport.getBoundingClientRect();
+  const availW = Math.max(240, rect.width - 80);
+  const availH = Math.max(240, rect.height - 110);
+  const fitRatio = Math.min(availW / image.width, availH / image.height, 1.15);
+  return Math.max(0.25, Math.floor(fitRatio * 20) / 20);
+}
+
+/** 以任意视口坐标事件 evt（含 clientX, clientY）为锚点精准缩放到 nextZoom，保持光标下的字迹稳稳不动 */
+function zoomToAtPoint(nextZoom, evt) {
+  if (!store.state.image || !evt) return;
+  const oldZoom = store.state.zoom || 1;
+  const targetZoom = clamp(Math.round(nextZoom * 1000) / 1000, 0.25, 4.0);
+  if (targetZoom === oldZoom) return;
+
+  const oldCanvasRect = dom.stageCanvas.getBoundingClientRect();
+  const imgX = (evt.clientX - oldCanvasRect.left) / oldZoom;
+  const imgY = (evt.clientY - oldCanvasRect.top) / oldZoom;
+
+  store.setZoom(targetZoom);
+
+  const newCanvasRect = dom.stageCanvas.getBoundingClientRect();
+  const newPointClientX = newCanvasRect.left + imgX * targetZoom;
+  const newPointClientY = newCanvasRect.top + imgY * targetZoom;
+  dom.stageScroll.scrollLeft += newPointClientX - evt.clientX;
+  dom.stageScroll.scrollTop += newPointClientY - evt.clientY;
+  scheduleStageOverlaySync();
+}
+
 function applyStageZoom(state) {
   if (!state.image) return;
   const scaledW = Math.round(state.image.width * state.zoom);
@@ -584,27 +648,254 @@ function applyStageZoom(state) {
   dom.stageCanvas.style.width = `${scaledW}px`;
   dom.stageCanvas.style.height = `${scaledH}px`;
   dom.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+  scheduleStageOverlaySync();
 }
 
 function fitCanvasToViewport() {
-  const { image } = store.state;
-  if (!image || !image.width || !image.height) return;
-  const rect = dom.canvasViewport.getBoundingClientRect();
-  const availW = Math.max(240, rect.width - 80);
-  const availH = Math.max(240, rect.height - 110);
-  const fitRatio = Math.min(availW / image.width, availH / image.height, 1.15);
-  store.setZoom(Math.max(0.25, Math.floor(fitRatio * 20) / 20));
+  if (!store.state.image) return;
+  store.setZoom(computeFitZoom());
+}
+
+/** 合并同帧内的微工具条与迷你小地图定位重算，保持 60fps 零抖动 */
+function scheduleStageOverlaySync() {
+  if (stageOverlaySyncRaf !== null) return;
+  stageOverlaySyncRaf = requestAnimationFrame(() => {
+    stageOverlaySyncRaf = null;
+    syncFloatingAnnBar();
+    syncMinimap();
+  });
+}
+
+/** V1.4.0 选中批注就地悬浮微工具条定位与按钮态同步 */
+function syncFloatingAnnBar() {
+  const state = store.state;
+  const selected = store.getSelectedAnnotation();
+  const bar = dom.floatingAnnBar;
+  if (!bar) return;
+
+  const shouldHide =
+    !state.image ||
+    !selected ||
+    isRendererDragging ||
+    Boolean(panDragState?.moved) ||
+    Boolean(inlineEditingId) ||
+    state.compareOriginal ||
+    state.clozeMode ||
+    state.activeTool !== "select" ||
+    state.visibleLayers[selected.category] === false;
+
+  if (shouldHide) {
+    bar.classList.add("hidden");
+    return;
+  }
+
+  // 同步四色圆点高亮、字号界限、标记样式与显隐文案
+  bar.querySelectorAll(".fab-color-dot").forEach((dot) => {
+    dot.classList.toggle("is-active", dot.dataset.cat === selected.category);
+  });
+  dom.fabFontDec.disabled = (selected.font_size || DEFAULT_FONT_SIZE) <= MIN_FONT_SIZE;
+  dom.fabFontInc.disabled = (selected.font_size || DEFAULT_FONT_SIZE) >= MAX_FONT_SIZE;
+  dom.fabMarkType.value = selected.mark_type || "underline";
+  dom.fabToggleVisible.textContent = selected.visible === false ? "显示" : "隐藏";
+  dom.fabToggleVisible.title = selected.visible === false ? "显示此条批注" : "隐藏此条批注";
+
+  const vpRect = dom.canvasViewport.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0) {
+    bar.classList.add("hidden");
+    return;
+  }
+
+  // 优先取真实挂载文字热区/文字组的屏幕包围盒，单条隐藏或尚未重绘时回退到归一化 box 计算
+  let boxRect = null;
+  const mountedItems = dom.annotationSvg.querySelectorAll(".annotation-item");
+  for (const el of mountedItems) {
+    if (el.dataset.id === selected.id) {
+      const textHit =
+        el.querySelector(".annotation-box-bg") || el.querySelector(".annotation-text-group");
+      const rectCandidate = (textHit || el).getBoundingClientRect();
+      if (rectCandidate.width > 0 && rectCandidate.height > 0) {
+        boxRect = rectCandidate;
+      }
+      break;
+    }
+  }
+  if (!boxRect) {
+    const canvasRect = dom.stageCanvas.getBoundingClientRect();
+    const box = selected.box || { x: 0.5, y: 0.5, w: 0.2, h: 0.08 };
+    boxRect = {
+      left: canvasRect.left + box.x * canvasRect.width,
+      right: canvasRect.left + (box.x + box.w) * canvasRect.width,
+      top: canvasRect.top + box.y * canvasRect.height,
+      bottom: canvasRect.top + (box.y + box.h) * canvasRect.height,
+    };
+  }
+
+  // 目标批注完全滑出视口时自动隐藏，避免微工具条悬空遮挡
+  if (
+    boxRect.bottom < vpRect.top - 12 ||
+    boxRect.top > vpRect.bottom + 12 ||
+    boxRect.right < vpRect.left - 12 ||
+    boxRect.left > vpRect.right + 12
+  ) {
+    bar.classList.add("hidden");
+    return;
+  }
+
+  bar.classList.remove("hidden");
+  const barW = bar.offsetWidth || 360;
+  const barH = bar.offsetHeight || 36;
+
+  const boxTopRel = boxRect.top - vpRect.top;
+  const boxBottomRel = boxRect.bottom - vpRect.top;
+  const boxCenterXRel = (boxRect.left + boxRect.right) / 2 - vpRect.left;
+
+  // 智能贴在上方 10px，顶部不足自动翻转到下方，底部避让缩放控制条
+  let top = boxTopRel - barH - 10;
+  if (top < 10) {
+    top = boxBottomRel + 10;
+  }
+  const maxBottomTop = Math.max(10, vpRect.height - barH - 64);
+  if (top > maxBottomTop) {
+    top = clamp(boxTopRel - barH - 10, 10, maxBottomTop);
+  }
+  const left = clamp(boxCenterXRel - barW / 2, 10, Math.max(10, vpRect.width - barW - 10));
+
+  bar.style.left = `${Math.round(left)}px`;
+  bar.style.top = `${Math.round(top)}px`;
+}
+
+/** V1.4.0 放大局部右下角迷你导航小地图同步（仅在产生滚动溢出时浮现） */
+function syncMinimap() {
+  const minimap = dom.canvasMinimap;
+  if (!minimap) return;
+  const image = store.state.image;
+  if (!image || !image.width || !image.height) {
+    minimap.classList.add("hidden");
+    return;
+  }
+
+  const sc = dom.stageScroll;
+  const hasOverflow =
+    sc.scrollWidth > sc.clientWidth + 6 || sc.scrollHeight > sc.clientHeight + 6;
+  if (!hasOverflow) {
+    minimap.classList.add("hidden");
+    return;
+  }
+
+  minimap.classList.remove("hidden");
+  minimap.classList.toggle("is-collapsed", isMinimapCollapsed);
+  dom.btnMinimapToggle.textContent = isMinimapCollapsed ? "+" : "−";
+  dom.btnMinimapToggle.title = isMinimapCollapsed ? "展开导航小地图" : "收起导航小地图";
+
+  const imgSrc = image.objectUrl || dom.noteImage.src || "";
+  if (imgSrc && dom.minimapImg.src !== imgSrc) {
+    dom.minimapImg.src = imgSrc;
+  }
+
+  if (isMinimapCollapsed) return;
+
+  // 按原图真实宽高比设置缩略图区尺寸（宽上限 124px，高上限 164px）
+  const aspect = image.width / image.height;
+  let bodyW = 124;
+  let bodyH = Math.round(bodyW / aspect);
+  if (bodyH > 164) {
+    bodyH = 164;
+    bodyW = Math.max(56, Math.round(bodyH * aspect));
+  }
+  dom.minimapBody.style.width = `${bodyW}px`;
+  dom.minimapBody.style.height = `${bodyH}px`;
+
+  // 用真实屏幕包围盒交集计算当前视口占整页原图的归一化范围（自动精确扣除舞台四周留白 padding）
+  const canvasRect = dom.stageCanvas.getBoundingClientRect();
+  const scrollRect = sc.getBoundingClientRect();
+  if (canvasRect.width <= 0 || canvasRect.height <= 0) return;
+
+  const visLeft = clamp((scrollRect.left - canvasRect.left) / canvasRect.width, 0, 1);
+  const visRight = clamp((scrollRect.right - canvasRect.left) / canvasRect.width, 0, 1);
+  const visTop = clamp((scrollRect.top - canvasRect.top) / canvasRect.height, 0, 1);
+  const visBottom = clamp((scrollRect.bottom - canvasRect.top) / canvasRect.height, 0, 1);
+
+  const boxW = Math.max(0.08, visRight - visLeft);
+  const boxH = Math.max(0.08, visBottom - visTop);
+  const boxLeft = clamp(visLeft, 0, Math.max(0, 1 - boxW));
+  const boxTop = clamp(visTop, 0, Math.max(0, 1 - boxH));
+
+  dom.minimapViewportBox.style.left = `${(boxLeft * 100).toFixed(2)}%`;
+  dom.minimapViewportBox.style.top = `${(boxTop * 100).toFixed(2)}%`;
+  dom.minimapViewportBox.style.width = `${(boxW * 100).toFixed(2)}%`;
+  dom.minimapViewportBox.style.height = `${(boxH * 100).toFixed(2)}%`;
+}
+
+/** 点击或按住拖动小地图时，瞬移画布视野居中到指定位置 */
+function jumpToMinimapClientPoint(clientX, clientY) {
+  if (!store.state.image) return;
+  const bodyRect = dom.minimapBody.getBoundingClientRect();
+  if (bodyRect.width <= 0 || bodyRect.height <= 0) return;
+
+  const nx = clamp((clientX - bodyRect.left) / bodyRect.width, 0, 1);
+  const ny = clamp((clientY - bodyRect.top) / bodyRect.height, 0, 1);
+
+  const canvasRect = dom.stageCanvas.getBoundingClientRect();
+  const scrollRect = dom.stageScroll.getBoundingClientRect();
+  if (canvasRect.width <= 0 || canvasRect.height <= 0) return;
+
+  const targetClientX = canvasRect.left + nx * canvasRect.width;
+  const targetClientY = canvasRect.top + ny * canvasRect.height;
+  const desiredLeft =
+    dom.stageScroll.scrollLeft + (targetClientX - (scrollRect.left + scrollRect.width / 2));
+  const desiredTop =
+    dom.stageScroll.scrollTop + (targetClientY - (scrollRect.top + scrollRect.height / 2));
+
+  dom.stageScroll.scrollLeft = Math.max(0, desiredLeft);
+  dom.stageScroll.scrollTop = Math.max(0, desiredTop);
+  syncMinimap();
+  syncFloatingAnnBar();
+}
+
+/** V1.4.0 快捷键速查弹窗开关 */
+function openShortcutsModal() {
+  closeAllDropdowns();
+  closeContextMenu();
+  dom.shortcutsModal.classList.remove("hidden");
+}
+
+function closeShortcutsModal() {
+  dom.shortcutsModal.classList.add("hidden");
+}
+
+function toggleShortcutsModal() {
+  if (dom.shortcutsModal.classList.contains("hidden")) {
+    openShortcutsModal();
+  } else {
+    closeShortcutsModal();
+  }
+}
+
+/** 构造带时间戳的剪贴板截图文件名（如 clipboard_note_20261228_234510.png） */
+function buildClipboardImageFilename(mimeType) {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp =
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_` +
+    `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const ext = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : "png";
+  return `clipboard_note_${stamp}.${ext}`;
 }
 
 /** 切页或整本恢复后同步主画布原图与二级偏好下拉框 */
 function syncActivePageStage(state, { refit = true } = {}) {
   if (!state.image) {
     dom.noteImage.removeAttribute("src");
+    dom.minimapImg.removeAttribute("src");
+    scheduleStageOverlaySync();
     return;
   }
   const nextSrc = state.image.objectUrl || "";
   if (dom.noteImage.src !== nextSrc && nextSrc) {
     dom.noteImage.src = nextSrc;
+  }
+  if (nextSrc && dom.minimapImg.src !== nextSrc) {
+    dom.minimapImg.src = nextSrc;
   }
   dom.selectSubject.value = state.subject || "general";
   dom.selectStyle.value = state.style || "gentle";
@@ -616,6 +907,7 @@ function syncActivePageStage(state, { refit = true } = {}) {
   } else {
     applyStageZoom(state);
   }
+  scheduleStageOverlaySync();
 }
 
 // ==================== 整页分析、多页追加与局部框选精批 ====================
@@ -1526,7 +1818,10 @@ function setFocusMode(enabled) {
   dom.btnFocusMode.classList.toggle("is-active", isFocusMode);
   dom.btnExitFocus.classList.toggle("hidden", !isFocusMode);
   if (store.state.image) {
-    requestAnimationFrame(() => applyStageZoom(store.state));
+    requestAnimationFrame(() => {
+      applyStageZoom(store.state);
+      scheduleStageOverlaySync();
+    });
   }
 }
 
@@ -1551,8 +1846,9 @@ function setSplitCompareActive(enabled) {
   applySplitCompareUI();
 }
 
-/** 跨页搜索命中点击后，平滑滚动居中聚焦到对应批注 */
-function scrollAnnotationIntoView(ann) {
+/** 点击右侧列表或跨页搜索命中项后，平滑滚动居中聚焦到对应批注 */
+function scrollAnnotationIntoView(annOrId) {
+  const ann = typeof annOrId === "string" ? store.getAnnotationById(annOrId) : annOrId;
   if (!ann || !store.state.image) return;
   const zoom = store.state.zoom || 1;
   const canvasRect = dom.stageCanvas.getBoundingClientRect();
@@ -1700,6 +1996,7 @@ function syncInspector(state) {
     dom.editorSection.classList.add("hidden");
     stopSpeechPlayback();
     dom.btnSpeakAnnotation.textContent = "朗读";
+    dom.fabSpeak.textContent = "朗读";
   } else {
     dom.editorSection.classList.remove("hidden");
     const catMeta = state.categories[selected.category];
@@ -1858,7 +2155,10 @@ function syncInspector(state) {
           store.switchPage(pageIdx);
         }
         store.selectAnnotation(ann.id);
-        requestAnimationFrame(() => scrollAnnotationIntoView(ann));
+        requestAnimationFrame(() => {
+          scrollAnnotationIntoView(ann.id);
+          renderer.pulseHighlightAnnotation(ann.id);
+        });
       });
 
       frag.appendChild(card);
@@ -1938,6 +2238,10 @@ function syncInspector(state) {
       commitPendingTextHistory();
       store.setActiveTool("select");
       store.selectAnnotation(ann.id);
+      requestAnimationFrame(() => {
+        scrollAnnotationIntoView(ann.id);
+        renderer.pulseHighlightAnnotation(ann.id);
+      });
     });
 
     frag.appendChild(card);
@@ -2000,6 +2304,7 @@ store.subscribe((state, reason) => {
     renderer.syncToolState(state);
     renderer.updateSelection(state.selectedId);
     syncInspector(state);
+    scheduleStageOverlaySync();
     return;
   }
 
@@ -2042,6 +2347,9 @@ store.subscribe((state, reason) => {
   }
   if (reason !== "prefs" && reason !== "font") {
     syncInspector(state);
+  }
+  if (reason !== "health" && reason !== "loading" && reason !== "prefs") {
+    scheduleStageOverlaySync();
   }
 });
 
@@ -2202,6 +2510,7 @@ function bindEvents() {
       toggleSpeakText(ann.text, {
         onStateChange: (speaking) => {
           dom.btnSpeakAnnotation.textContent = speaking ? "停止" : "朗读";
+          dom.fabSpeak.textContent = speaking ? "停止" : "朗读";
         },
         onUnsupported: (msg) => showToast(msg, "info", 3600),
       });
@@ -2557,7 +2866,8 @@ function bindEvents() {
       if (
         reviewCenter.isOpen() ||
         !dom.mobileSyncModal.classList.contains("hidden") ||
-        !dom.backupModal.classList.contains("hidden")
+        !dom.backupModal.classList.contains("hidden") ||
+        !dom.shortcutsModal.classList.contains("hidden")
       ) {
         return;
       }
@@ -2566,26 +2876,252 @@ function bindEvents() {
 
       const oldZoom = store.state.zoom || 1;
       const factor = evt.deltaY < 0 ? 1.12 : 0.89;
-      const nextZoom = clamp(Math.round(oldZoom * factor * 1000) / 1000, 0.25, 4.0);
-      if (nextZoom === oldZoom) return;
-
-      // 缩放前计算鼠标光标指向原图的未缩放逻辑像素坐标
-      const oldCanvasRect = dom.stageCanvas.getBoundingClientRect();
-      const imgX = (evt.clientX - oldCanvasRect.left) / oldZoom;
-      const imgY = (evt.clientY - oldCanvasRect.top) / oldZoom;
-
-      // 同步应用新缩放并立即根据重排后的舞台位置补偿滚动条，使光标下的笔记字迹稳稳不动
-      store.setZoom(nextZoom);
-      const newCanvasRect = dom.stageCanvas.getBoundingClientRect();
-      const newPointClientX = newCanvasRect.left + imgX * nextZoom;
-      const newPointClientY = newCanvasRect.top + imgY * nextZoom;
-      dom.stageScroll.scrollLeft += newPointClientX - evt.clientX;
-      dom.stageScroll.scrollTop += newPointClientY - evt.clientY;
+      zoomToAtPoint(oldZoom * factor, evt);
     },
     { passive: false }
   );
 
-  // 默认左键拖动画布空白/纸面平移看局部（兼容中键拖动与 Space 拖动；不与批注编辑/画笔/框选/滚动条冲突）
+  // V1.4.0 双击画布空白区快速切换「150% 局部 ↔ 适应屏幕」（严格排除批注与工具控件）
+  dom.stageScroll.addEventListener("dblclick", (evt) => {
+    if (!store.state.image || store.state.isLoading) return;
+    if (store.state.activeTool !== "select" || store.state.clozeMode) return;
+    if (
+      evt.target.closest(".annotation-item") ||
+      evt.target.closest(".annotation-anchor-editor") ||
+      evt.target.closest(".annotation-anchor-box") ||
+      evt.target.closest(".anchor-handle") ||
+      evt.target.closest(".box-resize-handle") ||
+      evt.target.closest(".cloze-mask-group") ||
+      evt.target.closest(".split-compare-bar") ||
+      evt.target.closest(".split-compare-handle") ||
+      evt.target.closest("#floating-ann-bar") ||
+      evt.target.closest("#canvas-minimap") ||
+      evt.target.closest("button, input, select, textarea")
+    ) {
+      return;
+    }
+
+    const fitZoom = computeFitZoom();
+    if (store.state.zoom <= fitZoom + 0.08) {
+      zoomToAtPoint(1.5, evt);
+    } else {
+      fitCanvasToViewport();
+    }
+  });
+
+  // 滚动画布或缩放窗口时实时重算悬浮微工具条与迷你小地图
+  dom.stageScroll.addEventListener(
+    "scroll",
+    () => {
+      scheduleStageOverlaySync();
+    },
+    { passive: true }
+  );
+  window.addEventListener("resize", () => {
+    scheduleStageOverlaySync();
+  });
+
+  // V1.4.0 选中批注就地悬浮微工具条事件绑定（完全阻断画布平移与双击穿透）
+  dom.floatingAnnBar.addEventListener("pointerdown", (evt) => {
+    evt.stopPropagation();
+  });
+  dom.floatingAnnBar.addEventListener("dblclick", (evt) => {
+    evt.stopPropagation();
+  });
+  dom.floatingAnnBar.addEventListener("click", async (evt) => {
+    const colorDot = evt.target.closest(".fab-color-dot");
+    if (!colorDot) return;
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    const nextCategory = colorDot.dataset.cat;
+    if (!nextCategory || nextCategory === selected.category) return;
+    commitPendingTextHistory();
+    const catMeta = store.state.categories[nextCategory];
+    const updated = store.updateAnnotation(
+      selected.id,
+      { category: nextCategory, color: catMeta ? catMeta.color : selected.color },
+      { recordHistory: true }
+    );
+    if (updated) {
+      await refreshStrokesForAnnotation(updated, false);
+    }
+  });
+
+  dom.fabFontDec.addEventListener("click", () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    commitPendingTextHistory();
+    const nextSize = clamp((selected.font_size || DEFAULT_FONT_SIZE) - 2, MIN_FONT_SIZE, MAX_FONT_SIZE);
+    if (nextSize === selected.font_size) return;
+    store.updateAnnotation(selected.id, { font_size: nextSize }, { recordHistory: true });
+  });
+
+  dom.fabFontInc.addEventListener("click", () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    commitPendingTextHistory();
+    const nextSize = clamp((selected.font_size || DEFAULT_FONT_SIZE) + 2, MIN_FONT_SIZE, MAX_FONT_SIZE);
+    if (nextSize === selected.font_size) return;
+    store.updateAnnotation(selected.id, { font_size: nextSize }, { recordHistory: true });
+  });
+
+  dom.fabMarkType.addEventListener("change", async () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    commitPendingTextHistory();
+    const updated = store.updateAnnotation(
+      selected.id,
+      { mark_type: dom.fabMarkType.value },
+      { recordHistory: false }
+    );
+    if (updated) {
+      await refreshStrokesForAnnotation(updated, true);
+    }
+  });
+
+  dom.fabFollowup.addEventListener("click", () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    dom.followupSection.open = true;
+    dom.inputFollowup.focus();
+  });
+
+  dom.fabSpeak.addEventListener("click", () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    toggleSpeakText(selected.text, {
+      onStateChange: (speaking) => {
+        dom.btnSpeakAnnotation.textContent = speaking ? "停止" : "朗读";
+        dom.fabSpeak.textContent = speaking ? "停止" : "朗读";
+      },
+      onUnsupported: (msg) => showToast(msg, "info", 3600),
+    });
+  });
+
+  dom.fabCopy.addEventListener("click", async () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    try {
+      await navigator.clipboard.writeText(selected.text || "");
+      showToast("已复制批注文字到剪贴板", "success", 2200);
+    } catch {
+      showToast("当前浏览器未授予剪贴板复制权限", "error");
+    }
+  });
+
+  dom.fabToggleVisible.addEventListener("click", () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    commitPendingTextHistory();
+    store.updateAnnotation(
+      selected.id,
+      { visible: selected.visible === false },
+      { recordHistory: true }
+    );
+  });
+
+  dom.fabDelete.addEventListener("click", () => {
+    const selected = store.getSelectedAnnotation();
+    if (!selected) return;
+    commitPendingTextHistory();
+    store.deleteAnnotation(selected.id);
+    showToast("已删除该条批注（可按 Ctrl+Z 撤销）", "info");
+  });
+
+  // V1.4.0 迷你导航小地图点击 / 拖动 60fps 瞬移与收起展开（严禁抢外层左键平移）
+  dom.canvasMinimap.addEventListener("pointerdown", (evt) => {
+    evt.stopPropagation();
+  });
+  dom.canvasMinimap.addEventListener("dblclick", (evt) => {
+    evt.stopPropagation();
+  });
+  dom.btnMinimapToggle.addEventListener("click", (evt) => {
+    evt.stopPropagation();
+    isMinimapCollapsed = !isMinimapCollapsed;
+    syncMinimap();
+  });
+  dom.minimapBody.addEventListener("pointerdown", (evt) => {
+    if (evt.button !== 0) return;
+    evt.stopPropagation();
+    evt.preventDefault();
+    isDraggingMinimap = true;
+    try {
+      dom.minimapBody.setPointerCapture(evt.pointerId);
+    } catch {
+      // 忽略不支持指针捕获的虚拟事件
+    }
+    jumpToMinimapClientPoint(evt.clientX, evt.clientY);
+  });
+  dom.minimapBody.addEventListener("pointermove", (evt) => {
+    if (!isDraggingMinimap) return;
+    evt.stopPropagation();
+    jumpToMinimapClientPoint(evt.clientX, evt.clientY);
+  });
+  const endMinimapDrag = (evt) => {
+    if (!isDraggingMinimap) return;
+    isDraggingMinimap = false;
+    try {
+      if (evt?.pointerId !== undefined) {
+        dom.minimapBody.releasePointerCapture(evt.pointerId);
+      }
+    } catch {
+      // 忽略已释放的指针捕获
+    }
+  };
+  dom.minimapBody.addEventListener("pointerup", endMinimapDrag);
+  dom.minimapBody.addEventListener("pointercancel", endMinimapDrag);
+
+  // V1.4.0 快捷键速查弹窗绑定
+  dom.btnShortcutsHelp.addEventListener("click", toggleShortcutsModal);
+  dom.btnCloseShortcuts.addEventListener("click", closeShortcutsModal);
+  dom.shortcutsModal.addEventListener("click", (evt) => {
+    if (evt.target === dom.shortcutsModal) {
+      closeShortcutsModal();
+    }
+  });
+
+  // V1.4.0 Ctrl+V 直接粘贴剪贴板截图秒批注（绝不拦截普通文本框中的纯文本粘贴）
+  window.addEventListener("paste", (evt) => {
+    const clipboardData = evt.clipboardData;
+    if (!clipboardData) return;
+
+    let imageFile = null;
+    const items = clipboardData.items;
+    if (items && items.length > 0) {
+      for (const item of items) {
+        if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+          imageFile = item.getAsFile();
+          if (imageFile) break;
+        }
+      }
+    }
+    // 兜底兼容部分截图软件把图片写入 clipboardData.files 而非 items 的情况
+    if (!imageFile && clipboardData.files && clipboardData.files.length > 0) {
+      for (const file of clipboardData.files) {
+        if (file && file.type && file.type.startsWith("image/")) {
+          imageFile = file;
+          break;
+        }
+      }
+    }
+    // 剪贴板中无图片时完全放行，绝不干扰文本框里的纯文本粘贴
+    if (!imageFile) return;
+
+    if (store.state.isLoading) {
+      evt.preventDefault();
+      showToast("当前正在分析上一页笔记，请稍候再粘贴截图", "info", 2800);
+      return;
+    }
+
+    evt.preventDefault();
+    const mimeType = imageFile.type || "image/png";
+    const fileName = buildClipboardImageFilename(mimeType);
+    const namedFile = new File([imageFile], fileName, { type: mimeType });
+    showToast(`已读取剪贴板截图（${fileName}），立即生成四色批注…`, "info", 3200);
+    handleImageFiles([namedFile]);
+  });
+
+  // 默认左键拖动画布空白/纸面平移看局部（兼容中键拖动与 Space 拖动；不与批注编辑/画笔/框选/微工具条/小地图/滚动条冲突）
   dom.stageScroll.addEventListener("pointerdown", (evt) => {
     // 放行原生滚动条点击拖动
     if (
@@ -2601,7 +3137,10 @@ function bindEvents() {
       evt.button === 0 &&
       store.state.activeTool === "select" &&
       !evt.target.closest(".annotation-item") &&
-      !evt.target.closest(".cloze-mask-group");
+      !evt.target.closest(".cloze-mask-group") &&
+      !evt.target.closest(".split-compare-bar") &&
+      !evt.target.closest("#floating-ann-bar") &&
+      !evt.target.closest("#canvas-minimap");
 
     if (!isMiddlePan && !isSpacePan && !isDirectLeftPan) {
       return;
@@ -2622,6 +3161,7 @@ function bindEvents() {
 
     if (panDragState.moved) {
       dom.stageScroll.classList.add("is-panning-active");
+      syncFloatingAnnBar();
     }
   });
 
@@ -2633,6 +3173,7 @@ function bindEvents() {
     if (!panDragState.moved && Math.hypot(dx, dy) >= 4) {
       panDragState.moved = true;
       dom.stageScroll.classList.add("is-panning-active");
+      syncFloatingAnnBar();
     }
     if (!panDragState.moved) return;
 
@@ -2652,6 +3193,8 @@ function bindEvents() {
       commitPendingNudgeHistory();
       closeInlineEditor(true);
       store.selectAnnotation(null);
+    } else {
+      scheduleStageOverlaySync();
     }
   };
 
@@ -2780,6 +3323,7 @@ function bindEvents() {
     toggleSpeakText(selected.text, {
       onStateChange: (speaking) => {
         dom.btnSpeakAnnotation.textContent = speaking ? "停止" : "朗读";
+        dom.fabSpeak.textContent = speaking ? "停止" : "朗读";
       },
       onUnsupported: (msg) => showToast(msg, "info", 3600),
     });
@@ -2899,6 +3443,10 @@ function bindEvents() {
         closeBackupModal();
         return;
       }
+      if (!dom.shortcutsModal.classList.contains("hidden")) {
+        closeShortcutsModal();
+        return;
+      }
       if (store.state.clozeMode) {
         store.setClozeMode(false);
         return;
@@ -2912,8 +3460,26 @@ function bindEvents() {
     if (
       reviewCenter.isOpen() ||
       !dom.backupModal.classList.contains("hidden") ||
+      !dom.mobileSyncModal.classList.contains("hidden") ||
       isTypingElement(document.activeElement)
     ) {
+      return;
+    }
+
+    // V1.4.0 快捷键 ? 开关快捷键速查弹窗
+    if (
+      (evt.key === "?" || (evt.shiftKey && evt.code === "Slash")) &&
+      !evt.ctrlKey &&
+      !evt.metaKey &&
+      !evt.altKey &&
+      !evt.repeat
+    ) {
+      evt.preventDefault();
+      toggleShortcutsModal();
+      return;
+    }
+
+    if (!dom.shortcutsModal.classList.contains("hidden")) {
       return;
     }
 

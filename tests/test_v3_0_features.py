@@ -268,8 +268,8 @@ class TestV30Features(unittest.TestCase):
                 self.assertTrue(unrelated.is_file(), "淘汰旧备份时绝不能误删无关文件")
 
     def test_v3_0_version_health_analyze_summary_and_readme(self) -> None:
-        """校验 app.version == 1.3.0、/api/health 零密钥泄露、analyze 返回 page_summary 与 V1.3.0 文档。"""
-        self.assertEqual(app.version, "1.3.0")
+        """校验 app.version == 1.4.0、/api/health 零密钥泄露、analyze 返回 page_summary 与 V1.4.0 文档。"""
+        self.assertEqual(app.version, "1.4.0")
         openapi_paths = set(app.openapi().get("paths", {}).keys())
         self.assertIn("/api/backups", openapi_paths)
         self.assertIn("/api/backups/{name}", openapi_paths)
@@ -288,7 +288,7 @@ class TestV30Features(unittest.TestCase):
         }
         with patch("app.api.notes.load_runtime_config", return_value=mock_cfg):
             health = health_check()
-        self.assertEqual(health["version"], "1.3.0")
+        self.assertEqual(health["version"], "1.4.0")
         self.assertNotIn("NEVER-LEAK", json.dumps(health, ensure_ascii=False))
 
         # 验证 /api/notes/analyze 响应含 page_summary 与 tags/mastery
@@ -319,8 +319,21 @@ class TestV30Features(unittest.TestCase):
         self.assertIn(".inkmate_backups/", ignore_text)
 
         readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-        for keyword in ("V1.3.0", "挖空自测", "掌握度", "右键", "保险箱", "/api/backups", "标签"):
-            self.assertIn(keyword, readme_text, f"README.md 缺少 V1.3.0 关键说明: {keyword}")
+        for keyword in (
+            "V1.4.0",
+            "悬浮微工具条",
+            "Ctrl + V",
+            "小地图",
+            "呼吸光环",
+            "快捷键速查",
+            "挖空自测",
+            "掌握度",
+            "右键",
+            "保险箱",
+            "/api/backups",
+            "标签",
+        ):
+            self.assertIn(keyword, readme_text, f"README.md 缺少 V1.4.0 关键说明: {keyword}")
 
 
 if __name__ == "__main__":
