@@ -93,20 +93,116 @@
     }
 
     .preview-box {
+      position: relative;
       width: 100%;
-      min-height: 220px;
-      border-radius: 14px;
-      border: 1.5px dashed var(--border);
+      min-height: 240px;
+      border-radius: 16px;
+      border: 2px dashed var(--border);
       background: var(--paper-soft);
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
       overflow: hidden;
-      padding: 12px;
+      padding: 18px 14px;
       text-align: center;
       color: var(--muted);
-      font-size: 13.5px;
+      font-size: 14px;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.16s ease, background-color 0.16s ease;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .preview-box:active {
+      transform: scale(0.985);
+      border-color: var(--brand);
+      background: #EFE7DA;
+    }
+
+    .camera-pulse-circle {
+      width: 68px;
+      height: 68px;
+      border-radius: 50%;
+      background: rgba(61, 90, 88, 0.1);
+      border: 1.5px solid rgba(61, 90, 88, 0.25);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 10px;
+      animation: mobilePulse 2.2s ease-in-out infinite;
+    }
+
+    @keyframes mobilePulse {
+      0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(61, 90, 88, 0.22); }
+      50% { transform: scale(1.05); box-shadow: 0 0 0 10px rgba(61, 90, 88, 0); }
+    }
+
+    .drop-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .drop-sub {
+      margin: 5px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .preview-tap-badge {
+      position: absolute;
+      right: 10px;
+      bottom: 10px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(45, 38, 31, 0.76);
+      color: #FCF9F3;
+      font-size: 11.5px;
+      font-weight: 600;
+      display: none;
+      pointer-events: none;
+    }
+
+    .preview-box.has-image .preview-tap-badge {
+      display: inline-block;
+    }
+
+    .upload-progress-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--paper-soft);
+      overflow: hidden;
+      display: none;
+    }
+
+    .upload-progress-track.is-active {
+      display: block;
+    }
+
+    .upload-progress-bar {
+      width: 45%;
+      height: 100%;
+      border-radius: 999px;
+      background: var(--brand);
+      animation: progressSlide 1.1s ease-in-out infinite;
+    }
+
+    @keyframes progressSlide {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(260%); }
+    }
+
+    .btn-primary.is-sent {
+      background: var(--ok);
+      animation: sentPop 0.28s ease;
+    }
+
+    @keyframes sentPop {
+      0% { transform: scale(0.96); }
+      60% { transform: scale(1.02); }
+      100% { transform: scale(1); }
     }
 
     .preview-box img {
@@ -295,20 +391,27 @@
       <span id="session-label">正在校验传图会话…</span>
     </div>
 
-    <div id="preview-box" class="preview-box">
-      <img id="preview-img" alt="笔记照片预览" />
-      <div class="preview-placeholder">
-        <svg viewBox="0 0 40 40" width="42" height="42" fill="none" aria-hidden="true">
-          <rect x="5" y="9" width="30" height="22" rx="4" stroke="#8C7E6D" stroke-width="2" />
-          <circle cx="20" cy="20" r="5" stroke="#8C7E6D" stroke-width="2" />
-          <path d="M14 9L16 6H24L26 9" stroke="#8C7E6D" stroke-width="2" stroke-linejoin="round" />
-        </svg>
-        <p style="margin:8px 0 0;">尚未选择笔记照片</p>
+    <!-- V1.8.0 整块可点击的拍照/选图核心区（未选图轻点即拍，已选图点图可快速旋转） -->
+    <div id="mobile-drop-area" class="preview-box" role="button" tabindex="0" aria-label="轻点这里拍照或选择笔记图">
+      <div id="preview-box" style="display:contents;">
+        <img id="preview-img" alt="笔记照片预览" />
+        <span class="preview-tap-badge">点图顺时针旋转 90°</span>
+        <div class="preview-placeholder">
+          <div class="camera-pulse-circle">
+            <svg viewBox="0 0 40 40" width="34" height="34" fill="none" aria-hidden="true">
+              <rect x="5" y="10" width="30" height="21" rx="4" stroke="#3D5A58" stroke-width="2.2" />
+              <circle cx="20" cy="20.5" r="5" stroke="#3D5A58" stroke-width="2.2" />
+              <path d="M14 10L16 7H24L26 10" stroke="#3D5A58" stroke-width="2.2" stroke-linejoin="round" />
+            </svg>
+          </div>
+          <p class="drop-title">轻点中间这里，拍照或选笔记图</p>
+          <p class="drop-sub">支持直接拍照、手机相册选图，发送前自动轻压缩提速</p>
+        </div>
       </div>
     </div>
 
     <div class="preview-tools">
-      <button id="btn-mobile-rotate" class="btn btn-secondary rotate-btn" type="button" disabled>旋转 90°</button>
+      <button id="btn-mobile-rotate" class="btn btn-secondary rotate-btn" type="button" disabled>↻ 旋转 90°</button>
       <span id="rotate-meta" class="rotate-meta">当前角度 0° · 发送前自动轻压缩</span>
     </div>
 
@@ -316,8 +419,12 @@
     <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
     <input id="album-input" type="file" accept="image/png,image/jpeg,image/webp,image/*" hidden />
 
+    <div id="upload-progress-track" class="upload-progress-track" aria-hidden="true">
+      <div class="upload-progress-bar"></div>
+    </div>
+
     <div class="btn-row">
-      <button id="btn-pick-photo" class="btn btn-secondary" type="button">拍照或从相册选笔记</button>
+      <button id="btn-pick-photo" class="btn btn-secondary" type="button">重拍或换一张笔记</button>
       <button id="btn-pick-album" class="btn btn-secondary" type="button" style="min-height:42px;font-size:14px;">从手机相册选择</button>
       <button id="btn-send" class="btn btn-primary" type="button" disabled>发送到电脑工作台</button>
     </div>
@@ -337,10 +444,12 @@
 
       const sessionPill = document.getElementById("session-pill");
       const sessionLabel = document.getElementById("session-label");
+      const mobileDropArea = document.getElementById("mobile-drop-area");
       const previewBox = document.getElementById("preview-box");
       const previewImg = document.getElementById("preview-img");
       const btnMobileRotate = document.getElementById("btn-mobile-rotate");
       const rotateMeta = document.getElementById("rotate-meta");
+      const uploadProgressTrack = document.getElementById("upload-progress-track");
       const cameraInput = document.getElementById("camera-input");
       const albumInput = document.getElementById("album-input");
       const btnPickPhoto = document.getElementById("btn-pick-photo");
@@ -473,17 +582,38 @@
         rotateDeg = 0;
         rawImageUrl = URL.createObjectURL(file);
         previewImg.src = rawImageUrl;
+        mobileDropArea.classList.add("has-image");
         previewBox.classList.add("has-image");
         btnMobileRotate.disabled = false;
         rotateMeta.textContent = "当前角度 0° · 发送前自动轻压缩";
+        btnSend.classList.remove("is-sent");
         btnSend.disabled = false;
         btnSend.textContent = "发送到电脑工作台";
-        showStatus("照片已就绪，如需扶正可点「旋转 90°」，再发送到电脑端。", "info");
+        showStatus("照片已就绪，点图片或「↻ 旋转 90°」可扶正，再点下方发送到电脑。", "info");
       }
+
+      // V1.8.0 中间大片区域整块可点击：未选图即唤起拍照/选图，已选图轻点图片直接旋转 90°
+      mobileDropArea.addEventListener("click", function () {
+        if (btnPickPhoto.disabled) return;
+        if (!selectedFile) {
+          cameraInput.click();
+          return;
+        }
+        rotateDeg = (rotateDeg + 90) % 360;
+        if (navigator.vibrate) navigator.vibrate(15);
+        updateRotatedPreview();
+      });
+      mobileDropArea.addEventListener("keydown", function (evt) {
+        if (evt.key === "Enter" || evt.key === " ") {
+          evt.preventDefault();
+          mobileDropArea.click();
+        }
+      });
 
       btnMobileRotate.addEventListener("click", function () {
         if (!selectedFile) return;
         rotateDeg = (rotateDeg + 90) % 360;
+        if (navigator.vibrate) navigator.vibrate(15);
         updateRotatedPreview();
       });
 
@@ -511,6 +641,8 @@
         if (!selectedFile) return;
         btnSend.disabled = true;
         btnMobileRotate.disabled = true;
+        btnSend.classList.remove("is-sent");
+        uploadProgressTrack.classList.add("is-active");
         btnSend.textContent = "正在轻压缩并发送到电脑…";
         showStatus("正在按 " + rotateDeg + "° 方向自动轻压缩并传送笔记照片…", "info");
 
@@ -541,12 +673,16 @@
             const msg = (data && data.detail) || ("上传失败（HTTP " + res.status + "）");
             throw new Error(msg);
           }
+          uploadProgressTrack.classList.remove("is-active");
+          btnSend.classList.add("is-sent");
+          if (navigator.vibrate) navigator.vibrate(30);
           appendHistoryItem(uploadFile.name || targetName);
-          showStatus("发送成功！电脑工作台正在铺开笔记并生成四色批注，你也可以直接继续拍下一页。", "ok");
-          btnSend.textContent = "再次发送或继续拍下一页";
+          showStatus("发送成功 ✓ 电脑工作台正在铺开笔记并生成四色批注，继续点上方可拍下一页。", "ok");
+          btnSend.textContent = "✓ 已送达电脑 · 可再次发送";
           btnSend.disabled = false;
           btnMobileRotate.disabled = false;
         } catch (err) {
+          uploadProgressTrack.classList.remove("is-active");
           showStatus(err.message || "发送失败，请确认电脑与手机在同一 Wi-Fi 下。", "err");
           btnSend.textContent = "重试发送";
           btnSend.disabled = false;

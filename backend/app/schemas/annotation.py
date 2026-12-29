@@ -11,10 +11,10 @@ from app.core.models import AnnotationItem, Rect, Stroke
 
 
 class RectSchema(BaseModel):
-    """归一化矩形区域模型（坐标范围 0.0 ~ 1.0）。"""
+    """归一化矩形区域模型（支持图内 [0, 1] 及图外画布扩展坐标 x ∈ [-0.65, 1.75]、y ∈ [-0.20, 1.20]）。"""
 
-    x: float = Field(..., description="左上角归一化横坐标")
-    y: float = Field(..., description="左上角归一化纵坐标")
+    x: float = Field(..., description="左上角归一化横坐标（允许延伸至图外画布）")
+    y: float = Field(..., description="左上角归一化纵坐标（允许延伸至图外画布）")
     w: float = Field(..., description="归一化宽度")
     h: float = Field(..., description="归一化高度")
 
@@ -24,10 +24,10 @@ class RectSchema(BaseModel):
 
 
 class StrokeSchema(BaseModel):
-    """单条手绘矢量笔迹模型。"""
+    """单条手绘矢量笔迹模型（点列允许延伸至图外画布 x ∈ [-0.65, 1.75]、y ∈ [-0.20, 1.20]）。"""
 
     kind: str = Field(..., description="笔迹类型：circle/underline/wavy/check/bracket/arrow")
-    points: list[list[float]] = Field(default_factory=list, description="归一化点列 [[x, y], ...]")
+    points: list[list[float]] = Field(default_factory=list, description="归一化点列 [[x, y], ...]（允许图外扩展坐标）")
     width: float = Field(default=2.4, description="笔迹基准线宽")
     opacity: float = Field(default=0.92, description="笔迹透明度")
     taper: bool = Field(default=True, description="是否启用钢笔可变宽笔锋渲染")
@@ -63,9 +63,12 @@ class AnnotationSchema(BaseModel):
     source: str = Field(default="mock", description="批注来源标识")
     tags: list[str] = Field(default_factory=list, description="考点知识标签列表")
     mastery: str = Field(default="new", description="掌握度状态：new / fuzzy / mastered")
+    quote: str = Field(default="", description="原图被批注的精确短词或词组")
+    cloze_box: RectSchema | None = Field(default=None, description="词级精准挖空区域")
+    cloze_hint: str = Field(default="", description="挖空遮罩简短提示（≤8 字）")
 
     def to_domain(self) -> AnnotationItem:
-        """转换为核心领域层的 AnnotationItem 对象（向后兼容 tags 与 mastery 字段）。"""
+        """转换为核心领域层的 AnnotationItem 对象（向后兼容 tags、mastery、quote 与词级挖空字段）。"""
         kwargs: dict[str, Any] = {
             "id": self.id,
             "category": self.category,
@@ -86,6 +89,12 @@ class AnnotationSchema(BaseModel):
         if "mastery" in item_field_names:
             raw_mastery = (self.mastery or "new").strip().lower()
             kwargs["mastery"] = raw_mastery if raw_mastery in {"new", "fuzzy", "mastered"} else "new"
+        if "quote" in item_field_names:
+            kwargs["quote"] = str(self.quote or "").strip()
+        if "cloze_box" in item_field_names:
+            kwargs["cloze_box"] = self.cloze_box.to_domain() if self.cloze_box is not None else None
+        if "cloze_hint" in item_field_names:
+            kwargs["cloze_hint"] = str(self.cloze_hint or "").strip()
         return AnnotationItem(**kwargs)
 
 
@@ -94,6 +103,10 @@ class RelayoutRequest(BaseModel):
 
     image_id: str = Field(..., description="此前分析接口返回的图片标识")
     annotations: list[AnnotationSchema] = Field(default_factory=list, description="待重新排版的批注列表")
+    prefer_margin_outside: bool = Field(
+        default=True,
+        description="是否默认将批注整齐排在图片右侧画布外侧（False 时回落图内贴身避让）",
+    )
 
 
 class InkPreviewRequest(BaseModel):

@@ -92,7 +92,9 @@ class TestV24Features(unittest.TestCase):
         # 跑通完整避让，确认无压字、无越界
         analysis = analyze_note_image(_make_note_png_bytes())
         items = MockAnnotator().generate(analysis, subject="english")
-        laid_out = layout_annotations(items, analysis.ink_grid, paper_bounds=analysis.paper_bounds)
+        laid_out = layout_annotations(
+            items, analysis.ink_grid, paper_bounds=analysis.paper_bounds, prefer_margin_outside=False
+        )
         self.assertGreaterEqual(len(laid_out), 4)
         for it in laid_out:
             self.assertLessEqual(it.box.h, 0.14, f"{it.id} 批注框高度仍过大: {it.box.h}")
@@ -157,7 +159,9 @@ class TestV24Features(unittest.TestCase):
         ]
 
         pb = analysis.paper_bounds
-        laid_out = layout_annotations(draft, analysis.ink_grid, paper_bounds=pb)
+        laid_out = layout_annotations(
+            draft, analysis.ink_grid, paper_bounds=pb, prefer_margin_outside=False
+        )
         self.assertEqual(len(laid_out), 2)
 
         for item in laid_out:

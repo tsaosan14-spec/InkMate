@@ -268,8 +268,8 @@ class TestV30Features(unittest.TestCase):
                 self.assertTrue(unrelated.is_file(), "淘汰旧备份时绝不能误删无关文件")
 
     def test_v3_0_version_health_analyze_summary_and_readme(self) -> None:
-        """校验 app.version == 1.7.0、/api/health 零密钥泄露、analyze 返回 page_summary 与 V1.7.0 文档。"""
-        self.assertEqual(app.version, "1.7.0")
+        """校验 app.version == 1.8.0、/api/health 零密钥泄露、analyze 返回 page_summary 与 V1.8.0 文档。"""
+        self.assertEqual(app.version, "1.8.0")
         openapi_paths = set(app.openapi().get("paths", {}).keys())
         self.assertIn("/api/backups", openapi_paths)
         self.assertIn("/api/backups/{name}", openapi_paths)
@@ -288,7 +288,7 @@ class TestV30Features(unittest.TestCase):
         }
         with patch("app.api.notes.load_runtime_config", return_value=mock_cfg):
             health = health_check()
-        self.assertEqual(health["version"], "1.7.0")
+        self.assertEqual(health["version"], "1.8.0")
         self.assertNotIn("NEVER-LEAK", json.dumps(health, ensure_ascii=False))
 
         # 验证 /api/notes/analyze 响应含 page_summary 与 tags/mastery
@@ -320,6 +320,10 @@ class TestV30Features(unittest.TestCase):
 
         readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         for keyword in (
+            "V1.8.0",
+            "图外",
+            "并排",
+            "词级",
             "V1.7.0",
             "触控板",
             "V1.6.0",

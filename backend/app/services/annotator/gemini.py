@@ -19,6 +19,7 @@ from app.services.annotator.base import (
     VALID_CATEGORIES,
     VALID_MARK_TYPES,
     BaseAnnotator,
+    avoid_existing_outside_boxes,
     build_draft_annotations_from_raw,
     build_followup_prompt,
     build_ink_grid_with_occupied,
@@ -42,10 +43,10 @@ except ImportError:  # pragma: no cover - 未安装 SDK 时延迟到运行时提
 # 默认与超时自动降级使用的极速视觉模型
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FAST_FALLBACK_MODEL = "gemini-3.5-flash-lite"
-# 客户端请求超时（毫秒）：30 秒限时，避免慢模型死等转圈
-GEMINI_TIMEOUT_MS = 30_000
+# 客户端请求超时（毫秒）：V1.8.0 收紧至 18 秒，避免慢响应长尾干等
+GEMINI_TIMEOUT_MS = 18_000
 
-# Interactions API 结构化输出 JSON Schema（V3.0 新增可选 page_summary 与单条 tags，零额外请求）
+# Interactions API 结构化输出 JSON Schema（V1.8.0：先 quote 后 box_2d 精准对齐 + 词级 cloze_box_2d/cloze_hint）
 GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -59,6 +60,24 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "quote": {
+                        "type": "string",
+                    },
+                    "box_2d": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
+                    "cloze_box_2d": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
+                    "cloze_hint": {
+                        "type": "string",
+                    },
                     "category": {
                         "type": "string",
                         "enum": list(VALID_CATEGORIES),
@@ -69,12 +88,6 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
                     },
                     "text": {
                         "type": "string",
-                    },
-                    "box_2d": {
-                        "type": "array",
-                        "items": {"type": "integer"},
-                        "minItems": 4,
-                        "maxItems": 4,
                     },
                     "tags": {
                         "type": "array",
@@ -211,7 +224,7 @@ class GeminiAnnotator(BaseAnnotator):
             raise ValueError("Gemini 局部精批需要提供原始笔记图片数据（image_bytes）。")
 
         norm_crop = normalize_crop_box(crop_box)
-        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=1024, quality=84)
+        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=896, quality=80)
         prompt = build_region_vision_prompt(
             subject=subject,
             style=style,
@@ -244,13 +257,14 @@ class GeminiAnnotator(BaseAnnotator):
         if not draft_items:
             raise RuntimeError("Gemini 未在该框选区域识别出有效批注，请适当放大选区后重试。")
 
-        # 把已有批注框标记进临时墨迹网格，零侵入复用 layout_annotations 避开已有文字框
+        # 把已有批注框标记进临时墨迹网格并避开已有图外右侧框，零重叠追加新精批
         occupied_grid = build_ink_grid_with_occupied(analysis.ink_grid, existing_annotations)
         laid_out = layout_annotations(
             draft_items,
             occupied_grid,
             paper_bounds=analysis.paper_bounds,
         )
+        laid_out = avoid_existing_outside_boxes(laid_out, existing_annotations)
         return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]
 
     def followup(
@@ -439,8 +453,8 @@ def _sanitize_custom_hint(custom_hint: str, max_len: int = MAX_CUSTOM_HINT_CHARS
 
 def _prepare_image_base64(
     image_bytes: bytes,
-    max_side: int = 1024,
-    quality: int = 82,
+    max_side: int = 896,
+    quality: int = 78,
 ) -> str:
     return prepare_full_image_base64(image_bytes, max_side=max_side, quality=quality)
 

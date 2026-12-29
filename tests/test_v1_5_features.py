@@ -183,7 +183,7 @@ class TestV15Features(unittest.TestCase):
             self.assertGreaterEqual(it.anchor.x, crop_box.x - 0.03)
             self.assertLessEqual(it.anchor.x2, crop_box.x2 + 0.03)
             self.assertGreaterEqual(it.box.x, 0.0)
-            self.assertLessEqual(it.box.x2, 1.0)
+            self.assertLessEqual(it.box.x2, 1.68 + 1e-4)
             self.assertGreaterEqual(len(it.strokes), 1)
             self.assertTrue(all(s.taper for s in it.strokes))
             self.assertLess(_rect_overlap_ratio(it.box, existing[0].box), 0.15)

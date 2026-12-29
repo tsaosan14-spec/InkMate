@@ -18,8 +18,11 @@ import {
   DEFAULT_CATEGORIES,
   DEFAULT_FONT_SIZE,
   DRAW_WIDTH_LEVELS,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
   clamp,
   getFontFamilyByPreset,
+  isAnnotationOutsideImage,
 } from "./state.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -524,13 +527,26 @@ export function layoutWrappedText(ann, width, height, fontFamily = HANDWRITING_F
 }
 
 /**
- * 选择从 box 边缘到 anchor 边缘最自然的起止连接点
+ * 选择从 box 边缘到 anchor 边缘最自然的起止连接点（图外右侧批注自动左缘→原图右缘优雅连线）
  */
 function pickConnectionEndpoints(box, anchor) {
   const bcx = box.x + box.w / 2;
   const bcy = box.y + box.h / 2;
   const acx = anchor.x + anchor.w / 2;
   const acy = anchor.y + anchor.h / 2;
+
+  // V1.8.0 图外右侧批注专用连接端口：从文字块左缘柔和指向原图锚点右缘
+  if (box.x >= 0.98) {
+    const start = [box.x - 0.008, bcy];
+    const end = [anchor.x + anchor.w + 0.006, acy];
+    return { start, end, dist: Math.hypot(end[0] - start[0], end[1] - start[1]) };
+  }
+  // 图外左侧批注：从文字块右缘指向原图锚点左缘
+  if (box.x + box.w <= 0.02) {
+    const start = [box.x + box.w + 0.008, bcy];
+    const end = [anchor.x - 0.006, acy];
+    return { start, end, dist: Math.hypot(end[0] - start[0], end[1] - start[1]) };
+  }
 
   const boxPorts = [
     [box.x, bcy],
@@ -565,11 +581,11 @@ function pickConnectionEndpoints(box, anchor) {
 }
 
 /**
- * 本地实时生成自然弯曲的手绘引导箭头笔迹（主曲线 + 末端两翼）
+ * 本地实时生成自然弯曲的手绘引导箭头笔迹（V1.8.0 放开坐标支持平滑延伸至图外画布）
  */
 export function buildLocalArrowStrokes(box, anchor, seed = "arrow") {
   const { start, end, dist } = pickConnectionEndpoints(box, anchor);
-  if (dist < 0.025) {
+  if (dist < 0.02) {
     return [];
   }
 
@@ -580,51 +596,52 @@ export function buildLocalArrowStrokes(box, anchor, seed = "arrow") {
 
   const nx = -dy / len;
   const ny = dx / len;
-  const bendDir = rand() > 0.5 ? 1 : -1;
-  const bendMag = clamp(len * 0.16, 0.014, 0.055) * bendDir;
+  const isOutside = isAnnotationOutsideImage(box);
+  const bendDir = isOutside ? (dy >= 0 ? -1 : 1) : rand() > 0.5 ? 1 : -1;
+  const bendMag = clamp(len * (isOutside ? 0.11 : 0.16), 0.012, 0.055) * bendDir;
 
   const ctrlX = (start[0] + end[0]) / 2 + nx * bendMag;
   const ctrlY = (start[1] + end[1]) / 2 + ny * bendMag;
 
-  const steps = 18;
+  const steps = 20;
   const shaftPoints = [];
   for (let i = 0; i <= steps; i += 1) {
     const t = i / steps;
     const inv = 1 - t;
-    const jitter = i === 0 || i === steps ? 0 : (rand() - 0.5) * 0.002;
+    const jitter = i === 0 || i === steps ? 0 : (rand() - 0.5) * 0.0016;
     const x = inv * inv * start[0] + 2 * inv * t * ctrlX + t * t * end[0] + nx * jitter;
     const y = inv * inv * start[1] + 2 * inv * t * ctrlY + t * t * end[1] + ny * jitter;
-    shaftPoints.push([clamp(x, 0.005, 0.995), clamp(y, 0.005, 0.995)]);
+    shaftPoints.push([clamp(x, -0.65, 1.75), clamp(y, -0.15, 1.15)]);
   }
 
   const prev = shaftPoints[shaftPoints.length - 2];
   const tip = shaftPoints[shaftPoints.length - 1];
   const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
-  const headLen = clamp(len * 0.09, 0.012, 0.024);
-  const spread = 0.52;
+  const headLen = clamp(len * 0.075, 0.011, 0.022);
+  const spread = 0.5;
 
   const leftWing = [
-    clamp(tip[0] - headLen * Math.cos(angle - spread), 0.005, 0.995),
-    clamp(tip[1] - headLen * Math.sin(angle - spread), 0.005, 0.995),
+    clamp(tip[0] - headLen * Math.cos(angle - spread), -0.65, 1.75),
+    clamp(tip[1] - headLen * Math.sin(angle - spread), -0.15, 1.15),
   ];
   const rightWing = [
-    clamp(tip[0] - headLen * Math.cos(angle + spread), 0.005, 0.995),
-    clamp(tip[1] - headLen * Math.sin(angle + spread), 0.005, 0.995),
+    clamp(tip[0] - headLen * Math.cos(angle + spread), -0.65, 1.75),
+    clamp(tip[1] - headLen * Math.sin(angle + spread), -0.15, 1.15),
   ];
 
   return [
     {
       kind: "arrow",
       points: shaftPoints,
-      width: 2.5,
-      opacity: 0.92,
+      width: isOutside ? 2.1 : 2.5,
+      opacity: isOutside ? 0.72 : 0.92,
       taper: true,
     },
     {
       kind: "arrow_head",
       points: [leftWing, tip, rightWing],
-      width: 2.4,
-      opacity: 0.94,
+      width: isOutside ? 2.0 : 2.4,
+      opacity: isOutside ? 0.78 : 0.94,
       taper: true,
     },
   ];
@@ -798,7 +815,8 @@ export class AnnotationRenderer {
     this.width = 1000;
     this.height = 1000;
     this.fontFamily = HANDWRITING_FONT_FAMILY;
-    this.showArrows = false; // 默认隐藏引导箭头，保持纸面纯净
+    this.showArrows = false;
+    this.arrowMode = "auto"; // V1.8.0 智能引导线：auto（图外自动显示/图内自动隐藏）| all | none
     this.clozeMode = false; // V3.0 挖空遮罩自测模式
     this.revealedClozeSet = new Set();
     this.activeTool = "select"; // select | region | crop | pen | highlighter | eraser
@@ -949,6 +967,13 @@ export class AnnotationRenderer {
     layers._overlay.appendChild(g);
   }
 
+  /** V1.8.0 按三态 arrowMode 判断单条批注是否显示曲线引导线 */
+  _shouldShowArrowForBox(box) {
+    if (this.arrowMode === "all" || this.showArrows) return true;
+    if (this.arrowMode === "none") return false;
+    return isAnnotationOutsideImage(box);
+  }
+
   /** V1.5.0 计算单条拖动时的磁吸对齐位置并渲染纤细青灰虚线参考线（Alt 键可临时跳过） */
   _applySnapAndRenderGuides(ds, rawX, rawY, altKey) {
     this._clearAlignGuides();
@@ -997,7 +1022,7 @@ export class AnnotationRenderer {
           const diff = Math.abs(mx.value - tx);
           if (diff <= SNAP_THRESHOLD && diff < bestDx) {
             bestDx = diff;
-            snappedX = clamp(tx - mx.offset, 0.01, Math.max(0.01, 0.99 - ds.originBox.w));
+            snappedX = clamp(tx - mx.offset, -0.55, 1.62);
             guideX = {
               x: tx,
               y1: Math.min(rawY, oy) - 0.02,
@@ -1013,7 +1038,7 @@ export class AnnotationRenderer {
           const diff = Math.abs(my.value - ty);
           if (diff <= SNAP_THRESHOLD && diff < bestDy) {
             bestDy = diff;
-            snappedY = clamp(ty - my.offset, 0.01, Math.max(0.01, 0.99 - ds.originBox.h));
+            snappedY = clamp(ty - my.offset, -0.1, 1.08);
             guideY = {
               y: ty,
               x1: Math.min(rawX, ox) - 0.02,
@@ -1032,9 +1057,9 @@ export class AnnotationRenderer {
         const line = createSvgEl("line", {
           class: "align-guide-line",
           x1: (guideX.x * this.width).toFixed(2),
-          y1: (clamp(guideX.y1, 0.005, 0.995) * this.height).toFixed(2),
+          y1: (clamp(guideX.y1, -0.1, 1.1) * this.height).toFixed(2),
           x2: (guideX.x * this.width).toFixed(2),
-          y2: (clamp(guideX.y2, 0.005, 0.995) * this.height).toFixed(2),
+          y2: (clamp(guideX.y2, -0.1, 1.1) * this.height).toFixed(2),
           "stroke-width": strokeW,
           "stroke-dasharray": dash,
         });
@@ -1043,9 +1068,9 @@ export class AnnotationRenderer {
       if (guideY) {
         const line = createSvgEl("line", {
           class: "align-guide-line",
-          x1: (clamp(guideY.x1, 0.005, 0.995) * this.width).toFixed(2),
+          x1: (clamp(guideY.x1, -0.58, 1.68) * this.width).toFixed(2),
           y1: (guideY.y * this.height).toFixed(2),
-          x2: (clamp(guideY.x2, 0.005, 0.995) * this.width).toFixed(2),
+          x2: (clamp(guideY.x2, -0.58, 1.68) * this.width).toFixed(2),
           y2: (guideY.y * this.height).toFixed(2),
           "stroke-width": strokeW,
           "stroke-dasharray": dash,
@@ -1161,6 +1186,11 @@ export class AnnotationRenderer {
     this.height = state.image.height || 1000;
     this.fontFamily = getFontFamilyByPreset(state.fontPreset);
     this.showArrows = Boolean(state.showArrows);
+    this.arrowMode = ["auto", "all", "none"].includes(state.arrowMode)
+      ? state.arrowMode
+      : this.showArrows
+        ? "all"
+        : "auto";
     this.clozeMode = Boolean(state.clozeMode);
     this.revealedClozeSet = new Set(state.revealedClozeIds || []);
     this.syncToolState(state);
@@ -1214,24 +1244,44 @@ export class AnnotationRenderer {
     }
   }
 
-  /** V3.0 构建挖空自测模式的磨砂暖纸遮罩贴纸（覆盖在 anchor 字迹区域，点击揭晓） */
+  /** V1.8.0 构建词级精准挖空自测贴纸（仅遮住核心关键词/可替换词，不盖整行整段笔记） */
   _buildClozeMaskGroup(ann, scale, categories) {
-    const padX = 0.008;
-    const padY = 0.007;
-    const minW = Math.max(0.1, ann.anchor.w + padX * 2);
-    const minH = Math.max(0.036, ann.anchor.h + padY * 2);
-    const cx = ann.anchor.x + ann.anchor.w / 2;
-    const cy = ann.anchor.y + ann.anchor.h / 2;
-    const nx = clamp(cx - minW / 2, 0.006, Math.max(0.006, 0.994 - minW));
-    const ny = clamp(cy - minH / 2, 0.006, Math.max(0.006, 0.994 - minH));
+    let targetRect;
+    if (ann.cloze_box && typeof ann.cloze_box === "object") {
+      targetRect = {
+        x: clamp(ann.cloze_box.x, 0.005, 0.96),
+        y: clamp(ann.cloze_box.y, 0.005, 0.96),
+        w: clamp(ann.cloze_box.w, 0.032, 0.34),
+        h: clamp(ann.cloze_box.h, 0.02, 0.12),
+      };
+    } else {
+      // 旧数据兜底：在 anchor 内收紧为一个紧凑词块（绝不盖整行！）
+      const tightW = clamp(Math.min(ann.anchor.w, 0.16), 0.05, 0.16);
+      const tightH = clamp(Math.min(ann.anchor.h, 0.042), 0.024, 0.042);
+      const cx = ann.anchor.x + Math.min(ann.anchor.w * 0.45, tightW * 0.6);
+      const cy = ann.anchor.y + ann.anchor.h / 2;
+      targetRect = {
+        x: clamp(cx - tightW / 2, 0.006, Math.max(0.006, 0.994 - tightW)),
+        y: clamp(cy - tightH / 2, 0.006, Math.max(0.006, 0.994 - tightH)),
+        w: tightW,
+        h: tightH,
+      };
+    }
+
+    const padX = 0.004;
+    const padY = 0.003;
+    const nx = clamp(targetRect.x - padX, 0.004, 0.97);
+    const ny = clamp(targetRect.y - padY, 0.004, 0.97);
+    const nw = clamp(targetRect.w + padX * 2, 0.042, 0.994 - nx);
+    const nh = clamp(targetRect.h + padY * 2, 0.024, 0.994 - ny);
 
     const x = nx * this.width;
     const y = ny * this.height;
-    const w = minW * this.width;
-    const h = minH * this.height;
-    const radius = Math.max(6, 7 * scale);
-    const catLabel = (categories?.[ann.category] || DEFAULT_CATEGORIES[ann.category])?.label || "批注";
-    const fontSize = Math.round(clamp(Math.min(15 * scale, h * 0.44), 11 * scale, 17 * scale));
+    const w = nw * this.width;
+    const h = nh * this.height;
+    const radius = Math.max(5, 5.5 * scale);
+    const shortHint = String(ann.cloze_hint || "").trim() || "点击揭晓";
+    const fontSize = Math.round(clamp(Math.min(13 * scale, h * 0.56, (w * 0.86) / Math.max(3, shortHint.length)), 9.5 * scale, 14.5 * scale));
 
     const g = createSvgEl("g", {
       class: "cloze-mask-group",
@@ -1248,20 +1298,20 @@ export class AnnotationRenderer {
       rx: radius.toFixed(2),
       ry: radius.toFixed(2),
       stroke: ann.color,
-      "stroke-width": Math.max(1.6, 1.9 * scale).toFixed(2),
-      "stroke-dasharray": `${(6 * scale).toFixed(1)} ${(4 * scale).toFixed(1)}`,
+      "stroke-width": Math.max(1.4, 1.6 * scale).toFixed(2),
+      "stroke-dasharray": `${(5 * scale).toFixed(1)} ${(3.5 * scale).toFixed(1)}`,
     });
     g.appendChild(rect);
 
     const label = createSvgEl("text", {
       class: "cloze-mask-label",
       x: (x + w / 2).toFixed(2),
-      y: (y + h / 2 + fontSize * 0.36).toFixed(2),
+      y: (y + h / 2 + fontSize * 0.35).toFixed(2),
       fill: ann.color,
       "font-size": fontSize,
       "text-anchor": "middle",
     });
-    label.textContent = `点我揭晓 · ${catLabel}`;
+    label.textContent = shortHint;
     g.appendChild(label);
 
     // 阻止冒泡，防止触发画布左键拖拽平移
@@ -1431,16 +1481,26 @@ export class AnnotationRenderer {
       });
     }
 
-    const resizeHandle = textGroupEl.querySelector(".box-resize-handle");
-    if (resizeHandle) {
-      const handleW = Math.max(6, 7 * scale);
-      const handleH = clamp(layout.boxH * 0.56, 16 * scale, 34 * scale);
-      resizeHandle.setAttribute("x", (layout.boxX + layout.boxW - handleW * 0.35).toFixed(2));
-      resizeHandle.setAttribute("y", (layout.boxY + (layout.boxH - handleH) / 2).toFixed(2));
-      resizeHandle.setAttribute("width", handleW.toFixed(2));
-      resizeHandle.setAttribute("height", handleH.toFixed(2));
-      resizeHandle.setAttribute("rx", (handleW / 2).toFixed(2));
-      resizeHandle.setAttribute("ry", (handleW / 2).toFixed(2));
+    // V1.8.0 右下角精致 L 型直角抓手几何同步（取代呆板右侧竖条）
+    const cornerHandle = textGroupEl.querySelector(".box-corner-handle");
+    if (cornerHandle) {
+      const arm = Math.max(9.5, 11.5 * scale);
+      const r = Math.max(3, 3.6 * scale);
+      const rx = layout.boxX + layout.boxW + 1.5 * scale;
+      const ry = layout.boxY + layout.boxH + 1.5 * scale;
+      const d = `M ${rx.toFixed(2)} ${(ry - arm).toFixed(2)} L ${rx.toFixed(2)} ${(ry - r).toFixed(2)} Q ${rx.toFixed(2)} ${ry.toFixed(2)} ${(rx - r).toFixed(2)} ${ry.toFixed(2)} L ${(rx - arm).toFixed(2)} ${ry.toFixed(2)}`;
+      cornerHandle.setAttribute("d", d);
+      cornerHandle.setAttribute("stroke-width", Math.max(2.6, 3.1 * scale).toFixed(2));
+    }
+    const cornerHit = textGroupEl.querySelector(".box-corner-hit");
+    if (cornerHit) {
+      const hitSize = Math.max(18, 22 * scale);
+      const rx = layout.boxX + layout.boxW + 2 * scale;
+      const ry = layout.boxY + layout.boxH + 2 * scale;
+      cornerHit.setAttribute("x", (rx - hitSize * 0.72).toFixed(2));
+      cornerHit.setAttribute("y", (ry - hitSize * 0.72).toFixed(2));
+      cornerHit.setAttribute("width", hitSize.toFixed(2));
+      cornerHit.setAttribute("height", hitSize.toFixed(2));
     }
 
     // V1.5.0 顶部中央磁吸旋转短竖线与圆形旋转手柄几何同步
@@ -1473,12 +1533,18 @@ export class AnnotationRenderer {
       "data-color": ann.color,
     });
 
-    // 1. 手绘笔迹层（真钢笔可变宽笔锋多边形，color 属性供同色悬停联动 drop-shadow 复用）
+    // 1. 手绘笔迹层（真钢笔可变宽笔锋多边形，智能根据图外/图内与 arrowMode 控制引导线显隐）
     const strokesGroup = createSvgEl("g", {
       class: "annotation-strokes",
       style: `color:${ann.color};`,
     });
-    this._populateStrokesGroup(strokesGroup, ann.strokes, ann.color, scale);
+    this._populateStrokesGroup(
+      strokesGroup,
+      ann.strokes,
+      ann.color,
+      scale,
+      this._shouldShowArrowForBox(ann.box)
+    );
     group.appendChild(strokesGroup);
 
     // 2. 选中态锚点可编辑框（支持平移与 4 角缩放，未选中时由 CSS 隐藏）
@@ -1523,14 +1589,19 @@ export class AnnotationRenderer {
     });
     textGroup.appendChild(textEl);
 
-    // V2.1 文字框右侧宽度拉伸柄（仅单选态由 CSS 显示，cursor: ew-resize）
-    const boxResizeHandle = createSvgEl("rect", {
-      class: "box-resize-handle",
-      fill: ann.color,
-      stroke: "#FCF9F3",
-      "stroke-width": Math.max(1.2, 1.4 * scale).toFixed(2),
+    // V1.8.0 右下角精致 L 型直角抓手（取代呆板右侧竖条，支持同时调宽与联动字号，双挂 box-resize-handle 兼容）
+    const boxCornerVisual = createSvgEl("path", {
+      class: "box-resize-handle box-corner-handle",
+      stroke: ann.color,
+      fill: "none",
     });
-    textGroup.appendChild(boxResizeHandle);
+    textGroup.appendChild(boxCornerVisual);
+
+    const boxCornerHit = createSvgEl("rect", {
+      class: "box-corner-hit",
+      fill: "transparent",
+    });
+    textGroup.appendChild(boxCornerHit);
 
     // V1.5.0 文字框正上方磁吸旋转短竖线与圆形旋转手柄（仅单选态由 CSS 显示）
     const boxRotateStem = createSvgEl("line", {
@@ -1657,12 +1728,12 @@ export class AnnotationRenderer {
       });
     }
 
-    // V2.1 按住文字框右侧拉伸柄：60fps 实时调整文字折行宽度并重算紧凑热区
-    boxResizeHandle.addEventListener("pointerdown", (evt) => {
-      if (evt.button !== 0 || this.isPanning || this.activeTool !== "select") return;
+    // V1.8.0 按住右下角 L 型角标：水平实时调宽折行，明显垂直拖拽时顺滑联动字号（14~36px）
+    const startCornerResize = (evt) => {
+      if (evt.button !== 0 || this.isPanning || this.activeTool !== "select" || this.clozeMode) return;
       evt.stopPropagation();
       if (this.callbacks.onSelect) {
-        this.callbacks.onSelect(ann.id);
+        this.callbacks.onSelect(ann.id, { shiftKey: false });
       }
 
       const mounted = this._findMountedItemElements(ann.id);
@@ -1680,7 +1751,9 @@ export class AnnotationRenderer {
         startClientY: evt.clientY,
         startSvgPt,
         originBox: { ...ann.box },
+        originFontSize: ann.font_size || DEFAULT_FONT_SIZE,
         currentBox: { ...ann.box },
+        currentFontSize: ann.font_size || DEFAULT_FONT_SIZE,
         currentStrokes: ann.strokes,
         moved: false,
         groupEl: mounted?.groupEl || group,
@@ -1688,7 +1761,9 @@ export class AnnotationRenderer {
         textGroupEl: mounted?.textGroupEl || textGroup,
         scale,
       };
-    });
+    };
+    boxCornerVisual.addEventListener("pointerdown", startCornerResize);
+    boxCornerHit.addEventListener("pointerdown", startCornerResize);
 
     // V1.5.0 按住顶部旋转小手柄：围绕文字框中心实时旋转（-8° ~ +8°，|deg|<=0.7° 磁吸回正 0°）
     boxRotateHandle.addEventListener("pointerdown", (evt) => {
@@ -1840,15 +1915,14 @@ export class AnnotationRenderer {
     return group;
   }
 
-  /** 将笔迹列表渲染进指定的 <g class="annotation-strokes">（遵循 showArrows 开关） */
-  _populateStrokesGroup(container, strokes, color, scale) {
+  /** 将笔迹列表渲染进指定的 <g class="annotation-strokes">（支持按条控制引导线显隐） */
+  _populateStrokesGroup(container, strokes, color, scale, showArrowForItem = false) {
     container.replaceChildren();
     if (!Array.isArray(strokes)) return;
 
     for (const stroke of strokes) {
       if (!Array.isArray(stroke.points) || stroke.points.length < 2) continue;
-      // 默认 showArrows === false 时彻底跳过所有引导箭头（arrow / arrow_head），纸面干净无杂线
-      if (!this.showArrows && String(stroke.kind || "").startsWith("arrow")) {
+      if (!showArrowForItem && String(stroke.kind || "").startsWith("arrow")) {
         continue;
       }
       const basePxWidth = getStrokeWidthPx(stroke, scale);
@@ -2160,7 +2234,13 @@ export class AnnotationRenderer {
         anchor: nextAnchor,
       });
       ds.currentStrokes = nextStrokes;
-      this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+      this._populateStrokesGroup(
+        ds.strokesGroupEl,
+        nextStrokes,
+        ds.annSnapshot.color,
+        ds.scale,
+        this._shouldShowArrowForBox(ds.annSnapshot.box)
+      );
       return;
     }
 
@@ -2201,20 +2281,39 @@ export class AnnotationRenderer {
         anchor: nextAnchor,
       });
       ds.currentStrokes = nextStrokes;
-      this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+      this._populateStrokesGroup(
+        ds.strokesGroupEl,
+        nextStrokes,
+        ds.annSnapshot.color,
+        ds.scale,
+        this._shouldShowArrowForBox(ds.annSnapshot.box)
+      );
       return;
     }
 
     if (ds.mode === "resize-box") {
-      const maxAllowedW = Math.min(0.65, Math.max(0.09, 0.99 - ds.originBox.x));
+      const maxAllowedW = Math.min(0.68, Math.max(0.09, 1.72 - ds.originBox.x));
       const nextW = clamp(ds.originBox.w + deltaNormX, 0.09, maxAllowedW);
+      const deltaPxY = nowPt.y - ds.startSvgPt.y;
+      const fontThreshold = 14 * ds.scale;
+      let nextFontSize = ds.originFontSize || DEFAULT_FONT_SIZE;
+      if (Math.abs(deltaPxY) >= fontThreshold) {
+        const effDy = deltaPxY > 0 ? deltaPxY - fontThreshold : deltaPxY + fontThreshold;
+        nextFontSize = clamp(
+          Math.round(nextFontSize + effDy / (9 * ds.scale)),
+          MIN_FONT_SIZE,
+          MAX_FONT_SIZE
+        );
+      }
+      ds.currentFontSize = nextFontSize;
+
       const tempBox = {
         ...ds.originBox,
         w: nextW,
       };
       const updatedLayout = this._syncTextGroupLayout(
         ds.textGroupEl,
-        { ...ds.annSnapshot, box: tempBox },
+        { ...ds.annSnapshot, box: tempBox, font_size: nextFontSize },
         ds.scale
       );
       const tightH = updatedLayout
@@ -2233,7 +2332,13 @@ export class AnnotationRenderer {
         ds.id
       );
       ds.currentStrokes = nextStrokes;
-      this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+      this._populateStrokesGroup(
+        ds.strokesGroupEl,
+        nextStrokes,
+        ds.annSnapshot.color,
+        ds.scale,
+        this._shouldShowArrowForBox(nextBox)
+      );
       return;
     }
 
@@ -2243,10 +2348,10 @@ export class AnnotationRenderer {
       let minDy = -Infinity;
       let maxDy = Infinity;
       for (const item of ds.items) {
-        minDx = Math.max(minDx, 0.01 - item.originBox.x);
-        maxDx = Math.min(maxDx, Math.max(0.01, 0.99 - item.originBox.w) - item.originBox.x);
-        minDy = Math.max(minDy, 0.01 - item.originBox.y);
-        maxDy = Math.min(maxDy, Math.max(0.01, 0.99 - item.originBox.h) - item.originBox.y);
+        minDx = Math.max(minDx, -0.55 - item.originBox.x);
+        maxDx = Math.min(maxDx, 1.62 - item.originBox.x);
+        minDy = Math.max(minDy, -0.1 - item.originBox.y);
+        maxDy = Math.min(maxDy, 1.08 - item.originBox.y);
       }
       const dx = clamp(deltaNormX, minDx, maxDx);
       const dy = clamp(deltaNormY, minDy, maxDy);
@@ -2256,8 +2361,8 @@ export class AnnotationRenderer {
       for (const item of ds.items) {
         const nextBox = {
           ...item.originBox,
-          x: clamp(item.originBox.x + dx, 0.01, Math.max(0.01, 0.99 - item.originBox.w)),
-          y: clamp(item.originBox.y + dy, 0.01, Math.max(0.01, 0.99 - item.originBox.h)),
+          x: clamp(item.originBox.x + dx, -0.55, 1.62),
+          y: clamp(item.originBox.y + dy, -0.1, 1.08),
         };
         item.currentBox = nextBox;
         const rot = item.annSnapshot.rotation || 0;
@@ -2277,16 +2382,17 @@ export class AnnotationRenderer {
             item.strokesGroupEl,
             nextStrokes,
             item.annSnapshot.color,
-            ds.scale
+            ds.scale,
+            this._shouldShowArrowForBox(nextBox)
           );
         }
       }
       return;
     }
 
-    // mode === "move-box"（带智能磁吸对齐参考线，按住 Alt 键临时自由微调）
-    const rawX = clamp(ds.originBox.x + deltaNormX, 0.01, Math.max(0.01, 0.99 - ds.originBox.w));
-    const rawY = clamp(ds.originBox.y + deltaNormY, 0.01, Math.max(0.01, 0.99 - ds.originBox.h));
+    // mode === "move-box"（允许自由拖入图内或拖出图外，并实时刷新智能引导线与对齐参考线）
+    const rawX = clamp(ds.originBox.x + deltaNormX, -0.55, 1.62);
+    const rawY = clamp(ds.originBox.y + deltaNormY, -0.1, 1.08);
     const snapped = this._applySnapAndRenderGuides(ds, rawX, rawY, Boolean(evt.altKey));
 
     const nextBox = {
@@ -2313,7 +2419,13 @@ export class AnnotationRenderer {
       ds.id
     );
     ds.currentStrokes = nextStrokes;
-    this._populateStrokesGroup(ds.strokesGroupEl, nextStrokes, ds.annSnapshot.color, ds.scale);
+    this._populateStrokesGroup(
+      ds.strokesGroupEl,
+      nextStrokes,
+      ds.annSnapshot.color,
+      ds.scale,
+      this._shouldShowArrowForBox(nextBox)
+    );
   }
 
   /** 松手结束交互：干净清理临时预览、参考线与旋转气泡并提交回调 */
@@ -2405,7 +2517,12 @@ export class AnnotationRenderer {
 
     if (ds.mode === "resize-box") {
       if (this.callbacks.onBoxResizeEnd) {
-        this.callbacks.onBoxResizeEnd(ds.id, ds.currentBox, ds.currentStrokes);
+        this.callbacks.onBoxResizeEnd(
+          ds.id,
+          ds.currentBox,
+          ds.currentStrokes,
+          ds.currentFontSize
+        );
       }
       return;
     }

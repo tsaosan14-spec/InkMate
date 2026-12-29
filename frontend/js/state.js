@@ -98,6 +98,16 @@ export function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
 }
 
+/** V1.8.0 判断批注文字框是否位于原图画布外侧（图外批注在智能模式下自动显示曲线引导线） */
+export function isAnnotationOutsideImage(box) {
+  if (!box || typeof box !== "object") return false;
+  const x = Number(box.x ?? 0);
+  const y = Number(box.y ?? 0);
+  const w = Number(box.w ?? 0);
+  const h = Number(box.h ?? 0);
+  return x >= 0.98 || x + w <= 0.02 || y + h <= 0.02 || y >= 0.98;
+}
+
 function defaultLayerVisibility() {
   return {
     correction: true,
@@ -147,12 +157,23 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
     h: clamp(Number(raw?.anchor?.h ?? 0.05), 0.02, 0.95),
   };
 
+  // V1.8.0 放开文字框与引导线支持图外画布坐标，默认可安全排布在图片右侧外侧（x >= 1.04）
   const box = {
-    x: clamp(Number(raw?.box?.x ?? 0.62), 0.01, 0.95),
-    y: clamp(Number(raw?.box?.y ?? 0.2), 0.01, 0.95),
-    w: clamp(Number(raw?.box?.w ?? 0.26), 0.08, 0.95),
+    x: clamp(Number(raw?.box?.x ?? 1.045), -0.58, 1.68),
+    y: clamp(Number(raw?.box?.y ?? 0.2), -0.12, 1.12),
+    w: clamp(Number(raw?.box?.w ?? 0.34), 0.08, 0.95),
     h: clamp(Number(raw?.box?.h ?? 0.09), 0.04, 0.95),
   };
+
+  let clozeBox = null;
+  if (raw?.cloze_box && typeof raw.cloze_box === "object") {
+    clozeBox = {
+      x: clamp(Number(raw.cloze_box.x ?? anchor.x), 0.005, 0.97),
+      y: clamp(Number(raw.cloze_box.y ?? anchor.y), 0.005, 0.97),
+      w: clamp(Number(raw.cloze_box.w ?? Math.min(anchor.w, 0.14)), 0.02, 0.45),
+      h: clamp(Number(raw.cloze_box.h ?? Math.min(anchor.h, 0.042)), 0.015, 0.22),
+    };
+  }
 
   const strokes = Array.isArray(raw?.strokes)
     ? raw.strokes
@@ -160,8 +181,8 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
         .map((s) => ({
           kind: String(s.kind || "line"),
           points: s.points.map((pt) => [
-            clamp(Number(pt[0] ?? 0), 0, 1),
-            clamp(Number(pt[1] ?? 0), 0, 1),
+            clamp(Number(pt[0] ?? 0), -0.68, 1.78),
+            clamp(Number(pt[1] ?? 0), -0.18, 1.18),
           ]),
           width: Number(s.width ?? 2.2),
           opacity: clamp(Number(s.opacity ?? 0.9), 0.1, 1),
@@ -186,6 +207,9 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
     category,
     color: String(raw?.color || catMeta.color),
     text: String(raw?.text ?? ""),
+    quote: String(raw?.quote ?? "").trim().slice(0, 80),
+    cloze_box: clozeBox,
+    cloze_hint: String(raw?.cloze_hint ?? "").trim().slice(0, 12),
     visible: raw?.visible !== false,
     mark_type: MARK_TYPE_LABELS[raw?.mark_type] ? raw.mark_type : catMeta.default_mark || "circle",
     font_size: clamp(Math.round(Number(raw?.font_size ?? DEFAULT_FONT_SIZE)), MIN_FONT_SIZE, MAX_FONT_SIZE),
@@ -293,7 +317,8 @@ class AppStore {
       style: "gentle",
       customHint: "",
       fontPreset: "kaiti",
-      showArrows: false, // 默认彻底隐藏碍眼引导箭头，用户可通过顶部小开关按需开启
+      showArrows: false, // 兼容旧契约：图内批注默认不显杂线；图外批注由 arrowMode="auto" 智能引导
+      arrowMode: "auto", // V1.8.0 三态引导线：auto（图外自动显示/图内自动隐藏）| all（全显）| none（全隐）
       activeTool: "select", // select | region | crop | pen | highlighter | eraser
       drawCategory: "correction",
       drawWidthLevel: "medium", // V1.6.0 自由手绘笔 3 档粗细：thin | medium | thick
@@ -681,18 +706,35 @@ class AppStore {
     this.notify("font");
   }
 
-  /** 切换是否显示批注引导箭头（默认 false 保持纯净无杂线纸面） */
-  toggleShowArrows() {
-    this.state.showArrows = !this.state.showArrows;
+  /** V1.8.0 循环切换三态引导线：auto（智能）-> all（全显）-> none（隐藏）-> auto */
+  cycleArrowMode() {
+    const order = ["auto", "all", "none"];
+    const curIdx = order.indexOf(this.state.arrowMode);
+    const nextMode = order[(curIdx + 1) % order.length];
+    this.state.arrowMode = nextMode;
+    this.state.showArrows = nextMode === "all";
     this.notify("arrows");
+    return nextMode;
+  }
+
+  /** 设置三态引导线模式 */
+  setArrowMode(mode) {
+    if (!["auto", "all", "none"].includes(mode)) return;
+    if (this.state.arrowMode === mode) return;
+    this.state.arrowMode = mode;
+    this.state.showArrows = mode === "all";
+    this.notify("arrows");
+  }
+
+  /** 兼容旧切换接口（切到三态循环） */
+  toggleShowArrows() {
+    return this.cycleArrowMode();
   }
 
   /** 设置是否显示引导箭头 */
   setShowArrows(flag) {
-    const next = Boolean(flag);
-    if (this.state.showArrows === next) return;
-    this.state.showArrows = next;
-    this.notify("arrows");
+    const nextMode = flag ? "all" : "none";
+    this.setArrowMode(nextMode);
   }
 
   // ==================== V3.0 挖空遮罩自测与跨页掌握度打卡 ====================
@@ -768,6 +810,29 @@ class AppStore {
     return Array.from(counter.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
       .map(([tag, count]) => ({ tag, count }));
+  }
+
+  /** V1.8.0 按四色类别分组汇总整本不重复考点标签（供右侧分类折叠标签栏使用） */
+  getAllNotebookTagsByCategory() {
+    const groups = {};
+    for (const cat of CATEGORY_ORDER) {
+      groups[cat] = new Map();
+    }
+    for (const page of this.state.pages) {
+      for (const ann of page.annotations || []) {
+        const cat = groups[ann.category] ? ann.category : "supplement";
+        for (const tag of ann.tags || []) {
+          groups[cat].set(tag, (groups[cat].get(tag) || 0) + 1);
+        }
+      }
+    }
+    const result = {};
+    for (const cat of CATEGORY_ORDER) {
+      result[cat] = Array.from(groups[cat].entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
+        .map(([tag, count]) => ({ tag, count }));
+    }
+    return result;
   }
 
   /** 设置加载中状态 */
@@ -903,7 +968,13 @@ class AppStore {
     if (notebookData.fontPreset && FONT_PRESETS[notebookData.fontPreset]) {
       this.state.fontPreset = notebookData.fontPreset;
     }
-    this.state.showArrows = Boolean(notebookData.showArrows);
+    if (["auto", "all", "none"].includes(notebookData.arrowMode)) {
+      this.state.arrowMode = notebookData.arrowMode;
+      this.state.showArrows = notebookData.arrowMode === "all";
+    } else {
+      this.state.showArrows = Boolean(notebookData.showArrows);
+      this.state.arrowMode = this.state.showArrows ? "all" : "auto";
+    }
     if (notebookData.usageStats && typeof notebookData.usageStats === "object") {
       this.state.usageStats = {
         calls: Math.max(0, Number(notebookData.usageStats.calls) || 0),
@@ -959,6 +1030,7 @@ class AppStore {
       activePageIndex: this.state.activePageIndex,
       fontPreset: this.state.fontPreset,
       showArrows: Boolean(this.state.showArrows),
+      arrowMode: this.state.arrowMode || "auto",
       usageStats: { ...this.state.usageStats },
       pages: serializablePages,
     };
@@ -1464,47 +1536,33 @@ class AppStore {
   }
 
   suggestManualPlacement() {
-    const candidates = [
-      { anchor: { x: 0.22, y: 0.22, w: 0.16, h: 0.045 }, box: { x: 0.64, y: 0.16, w: 0.28, h: 0.09 } },
-      { anchor: { x: 0.24, y: 0.42, w: 0.16, h: 0.045 }, box: { x: 0.64, y: 0.36, w: 0.28, h: 0.09 } },
-      { anchor: { x: 0.22, y: 0.62, w: 0.16, h: 0.045 }, box: { x: 0.64, y: 0.56, w: 0.28, h: 0.09 } },
-      { anchor: { x: 0.26, y: 0.78, w: 0.16, h: 0.045 }, box: { x: 0.62, y: 0.74, w: 0.28, h: 0.09 } },
-      { anchor: { x: 0.48, y: 0.3, w: 0.16, h: 0.045 }, box: { x: 0.06, y: 0.24, w: 0.28, h: 0.09 } },
-      { anchor: { x: 0.48, y: 0.58, w: 0.16, h: 0.045 }, box: { x: 0.06, y: 0.52, w: 0.28, h: 0.09 } },
-      { anchor: { x: 0.45, y: 0.82, w: 0.16, h: 0.045 }, box: { x: 0.08, y: 0.78, w: 0.28, h: 0.09 } },
-    ];
+    // V1.8.0 手动新增批注默认也整齐排在右侧图外画布（x = 1.045），不压原图字迹，用户可自由拖入图内
+    const boxW = 0.34;
+    const boxH = 0.09;
+    const boxX = 1.045;
+    let targetY = 0.12;
+    const rightSideAnns = this.state.annotations
+      .filter((a) => a.box && a.box.x >= 0.95)
+      .sort((a, b) => a.box.y - b.box.y);
 
-    let best = candidates[0];
-    let bestScore = Infinity;
-
-    for (const cand of candidates) {
-      let overlapPenalty = 0;
-      for (const existing of this.state.annotations) {
-        const dx = Math.abs(existing.box.x + existing.box.w / 2 - (cand.box.x + cand.box.w / 2));
-        const dy = Math.abs(existing.box.y + existing.box.h / 2 - (cand.box.y + cand.box.h / 2));
-        if (dx < 0.26 && dy < 0.11) {
-          overlapPenalty += (0.26 - dx) * (0.11 - dy) * 100;
-        }
-      }
-      if (overlapPenalty < bestScore) {
-        bestScore = overlapPenalty;
-        best = cand;
-      }
+    if (rightSideAnns.length > 0) {
+      const last = rightSideAnns[rightSideAnns.length - 1];
+      targetY = clamp(last.box.y + Math.max(0.08, last.box.h) + 0.024, 0.04, 0.92);
     }
 
-    const offset = (this.state.annotations.length % 4) * 0.025;
+    const anchorY = clamp(targetY + 0.015, 0.06, 0.88);
     return {
       anchor: {
-        x: clamp(best.anchor.x + offset * 0.5, 0.05, 0.78),
-        y: clamp(best.anchor.y + offset * 0.5, 0.06, 0.88),
-        w: best.anchor.w,
-        h: best.anchor.h,
+        x: 0.48,
+        y: anchorY,
+        w: 0.16,
+        h: 0.042,
       },
       box: {
-        x: clamp(best.box.x - offset * 0.4, 0.03, 0.68),
-        y: clamp(best.box.y + offset * 0.6, 0.04, 0.85),
-        w: best.box.w,
-        h: best.box.h,
+        x: boxX,
+        y: targetY,
+        w: boxW,
+        h: boxH,
       },
     };
   }

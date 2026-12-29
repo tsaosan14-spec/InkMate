@@ -9,7 +9,7 @@
  * 4. 脱离 DOM 离屏合成任意笔记页（renderPageToDataUrl）并调用 POST /api/export/pdf 导出 墨伴_整本批注.pdf
  */
 
-import { getFontFamilyByPreset } from "./state.js";
+import { getFontFamilyByPreset, isAnnotationOutsideImage } from "./state.js";
 import {
   TEXT_SOFT_HALO_COLOR,
   drawCalligraphyStroke,
@@ -34,6 +34,54 @@ function loadImageElement(src) {
   });
 }
 
+/** 按三态 arrowMode / showArrows 决定单条批注在导出时是否绘制引导线 */
+function shouldDrawArrowOnExport(ann, { showArrows = false, arrowMode = null } = {}) {
+  if (arrowMode === "all" || showArrows) return true;
+  if (arrowMode === "none") return false;
+  return isAnnotationOutsideImage(ann?.box);
+}
+
+/**
+ * V1.8.0 计算包含图外画布批注在内的完整离屏导出像素包围盒
+ * 当存在超出原图 [0, imgW] × [0, imgH] 的批注时，自动在外侧无缝扩展暖纸边栏绝不裁切
+ */
+function computeExpandedExportBounds(
+  pageLike,
+  imgW,
+  imgH,
+  { fontPreset = "kaiti", compareOriginal = false } = {}
+) {
+  let minX = 0;
+  let minY = 0;
+  let maxX = imgW;
+  let maxY = imgH;
+
+  if (!compareOriginal) {
+    const scale = getRenderScale(imgW, imgH);
+    const fontFamily = getFontFamilyByPreset(fontPreset);
+    const layerVis = pageLike.visibleLayers || pageLike.layerVisibility || {};
+    const annotations = Array.isArray(pageLike.annotations) ? pageLike.annotations : [];
+    const pad = Math.round(28 * scale);
+
+    for (const ann of annotations) {
+      if (ann.visible === false || layerVis[ann.category] === false) continue;
+      const layout = layoutWrappedText(ann, imgW, imgH, fontFamily);
+      minX = Math.min(minX, layout.boxX - pad);
+      minY = Math.min(minY, layout.boxY - pad);
+      maxX = Math.max(maxX, layout.boxX + layout.boxW + pad);
+      maxY = Math.max(maxY, layout.boxY + layout.boxH + pad);
+    }
+  }
+
+  const offsetX = Math.max(0, Math.round(-minX));
+  const offsetY = Math.max(0, Math.round(-minY));
+  const canvasW = Math.max(imgW, Math.round(maxX + offsetX));
+  const canvasH = Math.max(imgH, Math.round(maxY + offsetY));
+  const hasOutside = offsetX > 0 || offsetY > 0 || canvasW > imgW || canvasH > imgH;
+
+  return { canvasW, canvasH, offsetX, offsetY, hasOutside };
+}
+
 /**
  * 在离屏 Canvas 2D 上下文中绘制指定页（或当前 state）的全部可见自由手绘笔迹与四色批注
  */
@@ -42,7 +90,13 @@ function drawPageAnnotationsOnCanvas(
   pageLike,
   width,
   height,
-  { fontPreset = "kaiti", transparentBg = false, compareOriginal = false, showArrows = false } = {}
+  {
+    fontPreset = "kaiti",
+    transparentBg = false,
+    compareOriginal = false,
+    showArrows = false,
+    arrowMode = null,
+  } = {}
 ) {
   if (compareOriginal) {
     return 0;
@@ -92,11 +146,11 @@ function drawPageAnnotationsOnCanvas(
   );
 
   for (const ann of visibleItems) {
+    const drawArrowForAnn = shouldDrawArrowOnExport(ann, { showArrows, arrowMode });
     if (Array.isArray(ann.strokes)) {
       for (const stroke of ann.strokes) {
         if (!Array.isArray(stroke.points) || stroke.points.length < 2) continue;
-        // 遵循 showArrows 开关：默认关闭时不绘制引导箭头（arrow / arrow_head）
-        if (!showArrows && String(stroke.kind || "").startsWith("arrow")) {
+        if (!drawArrowForAnn && String(stroke.kind || "").startsWith("arrow")) {
           continue;
         }
         const basePxWidth = getStrokeWidthPx(stroke, scale);
@@ -197,28 +251,36 @@ export function triggerBlobDownload(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-/** 创建仅含当前可见批注的透明离屏 Canvas */
+/** 创建仅含当前可见批注的透明离屏 Canvas（支持图外自动扩边） */
 function buildOverlayCanvas(state, imgElement) {
-  const width = imgElement?.naturalWidth || state.image.width;
-  const height = imgElement?.naturalHeight || state.image.height;
+  const imgW = imgElement?.naturalWidth || state.image.width;
+  const imgH = imgElement?.naturalHeight || state.image.height;
+  const bounds = computeExpandedExportBounds(state, imgW, imgH, {
+    fontPreset: state.fontPreset,
+    compareOriginal: state.compareOriginal,
+  });
 
   const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = bounds.canvasW;
+  canvas.height = bounds.canvasH;
   const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, width, height);
-  const drawnCount = drawPageAnnotationsOnCanvas(ctx, state, width, height, {
+  ctx.clearRect(0, 0, bounds.canvasW, bounds.canvasH);
+  ctx.save();
+  ctx.translate(bounds.offsetX, bounds.offsetY);
+  const drawnCount = drawPageAnnotationsOnCanvas(ctx, state, imgW, imgH, {
     fontPreset: state.fontPreset,
     transparentBg: true,
     compareOriginal: state.compareOriginal,
     showArrows: Boolean(state.showArrows),
+    arrowMode: state.arrowMode || "auto",
   });
+  ctx.restore();
 
-  return { canvas, width, height, drawnCount };
+  return { canvas, width: bounds.canvasW, height: bounds.canvasH, drawnCount };
 }
 
 /**
- * V1.6.0 通用离屏单页渲染为 Blob（支持原图高清 PNG 与轻量 1600px JPEG，供预览弹窗、下载与剪贴板复用）
+ * V1.6.0 / V1.8.0 通用离屏单页渲染为 Blob（支持图外自动扩展暖纸批注边栏、高清 PNG 与轻量 1600px JPEG）
  */
 export async function renderPageToBlob(
   page,
@@ -229,6 +291,7 @@ export async function renderPageToBlob(
     quality = 0.88,
     fontPreset = "kaiti",
     showArrows = false,
+    arrowMode = null,
     compareOriginal = false,
   } = {}
 ) {
@@ -250,33 +313,53 @@ export async function renderPageToBlob(
   const isJpeg = format === "jpeg" || format === "jpg";
   const mimeType = isJpeg ? "image/jpeg" : "image/png";
   const effectiveMaxSide = Number(maxSide) > 0 ? Number(maxSide) : 0;
-  const longEdge = Math.max(natW, natH);
+
+  // 先按原始比例计算含图外批注的完整包围盒，再按 maxSide 等比缩放，确保绝不裁掉任何图外批注
+  const rawBounds = computeExpandedExportBounds(page, natW, natH, {
+    fontPreset,
+    compareOriginal,
+  });
+  const longEdge = Math.max(rawBounds.canvasW, rawBounds.canvasH);
   const ratio = effectiveMaxSide && longEdge > effectiveMaxSide ? effectiveMaxSide / longEdge : 1;
-  const width = Math.max(1, Math.round(natW * ratio));
-  const height = Math.max(1, Math.round(natH * ratio));
+
+  const imgW = Math.max(1, Math.round(natW * ratio));
+  const imgH = Math.max(1, Math.round(natH * ratio));
+  const offsetX = Math.round(rawBounds.offsetX * ratio);
+  const offsetY = Math.round(rawBounds.offsetY * ratio);
+  const canvasW = Math.max(imgW, Math.round(rawBounds.canvasW * ratio));
+  const canvasH = Math.max(imgH, Math.round(rawBounds.canvasH * ratio));
 
   const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = canvasW;
+  canvas.height = canvasH;
   const ctx = canvas.getContext("2d");
 
-  if (isJpeg) {
-    ctx.fillStyle = "#FFFFFF";
-    ctx.fillRect(0, 0, width, height);
+  if (includeBase || isJpeg) {
+    ctx.fillStyle = rawBounds.hasOutside ? "#FAF6EE" : "#FFFFFF";
+    ctx.fillRect(0, 0, canvasW, canvasH);
   } else {
-    ctx.clearRect(0, 0, width, height);
+    ctx.clearRect(0, 0, canvasW, canvasH);
   }
 
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
   if (includeBase && img) {
-    ctx.drawImage(img, 0, 0, width, height);
+    ctx.drawImage(img, 0, 0, imgW, imgH);
+    if (rawBounds.hasOutside) {
+      ctx.strokeStyle = "rgba(180, 165, 142, 0.45)";
+      ctx.lineWidth = Math.max(1, Math.round(ratio * 1.5));
+      ctx.strokeRect(0, 0, imgW, imgH);
+    }
   }
 
-  const drawnCount = drawPageAnnotationsOnCanvas(ctx, page, width, height, {
+  const drawnCount = drawPageAnnotationsOnCanvas(ctx, page, imgW, imgH, {
     fontPreset,
     transparentBg: !includeBase && !isJpeg,
     compareOriginal,
     showArrows: Boolean(showArrows),
+    arrowMode: arrowMode || (showArrows ? "all" : "auto"),
   });
+  ctx.restore();
 
   const blob = await canvasToBlob(canvas, mimeType, isJpeg ? quality : 1.0);
   const ext = isJpeg ? "jpg" : "png";
@@ -284,15 +367,15 @@ export async function renderPageToBlob(
     ? `墨伴_批注合成.${ext}`
     : `墨伴_纯批注层.${ext}`;
 
-  return { blob, width, height, drawnCount, mimeType, filename };
+  return { blob, width: canvasW, height: canvasH, drawnCount, mimeType, filename };
 }
 
 /**
- * V1.6.0 一键复制带批注完整合成图 PNG 到系统剪贴板（可直接粘贴到微信/QQ/Word/Notion）
+ * V1.6.0 / V1.8.0 一键复制带批注完整合成图 PNG 到系统剪贴板（含图外扩展边栏）
  */
 export async function copyMergedPngToClipboard(
   page,
-  { fontPreset = "kaiti", showArrows = false, compareOriginal = false } = {}
+  { fontPreset = "kaiti", showArrows = false, arrowMode = null, compareOriginal = false } = {}
 ) {
   if (!page) {
     throw new Error("请先上传笔记图片");
@@ -311,6 +394,7 @@ export async function copyMergedPngToClipboard(
     maxSide: 0,
     fontPreset,
     showArrows,
+    arrowMode,
     compareOriginal,
   });
 
@@ -324,7 +408,7 @@ export async function copyMergedPngToClipboard(
 }
 
 /**
- * 通用离屏单页合成函数：脱离 DOM 将任意笔记页的原图 + 四色批注 + 自由笔迹高清合成为 DataURL
+ * 通用离屏单页合成函数：脱离 DOM 将任意笔记页的原图 + 四色批注（含图外批注边栏）高清合成为 DataURL
  */
 export async function renderPageToDataUrl(
   page,
@@ -335,6 +419,7 @@ export async function renderPageToDataUrl(
     fontPreset = "kaiti",
     maxSide = 2200,
     showArrows = false,
+    arrowMode = null,
   } = {}
 ) {
   if (!page) {
@@ -346,66 +431,88 @@ export async function renderPageToDataUrl(
   const natW = img.naturalWidth || page.imageWidth || 1200;
   const natH = img.naturalHeight || page.imageHeight || 1600;
 
-  // 为整本 PDF 合成兼顾清晰度与网络体积，超大图等比限幅至 maxSide（默认 2200px）
-  const longEdge = Math.max(natW, natH);
+  const rawBounds = computeExpandedExportBounds(page, natW, natH, {
+    fontPreset,
+    compareOriginal: false,
+  });
+  const longEdge = Math.max(rawBounds.canvasW, rawBounds.canvasH);
   const ratio = maxSide && longEdge > maxSide ? maxSide / longEdge : 1;
-  const width = Math.max(1, Math.round(natW * ratio));
-  const height = Math.max(1, Math.round(natH * ratio));
+
+  const imgW = Math.max(1, Math.round(natW * ratio));
+  const imgH = Math.max(1, Math.round(natH * ratio));
+  const offsetX = Math.round(rawBounds.offsetX * ratio);
+  const offsetY = Math.round(rawBounds.offsetY * ratio);
+  const canvasW = Math.max(imgW, Math.round(rawBounds.canvasW * ratio));
+  const canvasH = Math.max(imgH, Math.round(rawBounds.canvasH * ratio));
 
   const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = canvasW;
+  canvas.height = canvasH;
   const ctx = canvas.getContext("2d");
 
   const isJpeg = mimeType === "image/jpeg";
-  if (isJpeg) {
-    ctx.fillStyle = "#FFFFFF";
-    ctx.fillRect(0, 0, width, height);
+  if (isJpeg || includeBase) {
+    ctx.fillStyle = rawBounds.hasOutside ? "#FAF6EE" : "#FFFFFF";
+    ctx.fillRect(0, 0, canvasW, canvasH);
   } else {
-    ctx.clearRect(0, 0, width, height);
+    ctx.clearRect(0, 0, canvasW, canvasH);
   }
 
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
   if (includeBase) {
-    ctx.drawImage(img, 0, 0, width, height);
+    ctx.drawImage(img, 0, 0, imgW, imgH);
   }
 
-  drawPageAnnotationsOnCanvas(ctx, page, width, height, {
+  drawPageAnnotationsOnCanvas(ctx, page, imgW, imgH, {
     fontPreset,
     transparentBg: !includeBase && !isJpeg,
     compareOriginal: false,
     showArrows,
+    arrowMode: arrowMode || (showArrows ? "all" : "auto"),
   });
+  ctx.restore();
 
   return canvas.toDataURL(mimeType, quality);
 }
 
 /**
- * 导出 1：单页合成图 PNG（原图原始分辨率 + 当前可见四色批注与自由笔迹）
+ * 导出 1：单页合成图 PNG（原图原始分辨率 + 图外自动扩展暖纸批注边栏 + 可见四色批注与自由笔迹）
  */
 export async function exportMergedPng(state, imgElement) {
   if (!state.image || !imgElement || !imgElement.naturalWidth) {
     throw new Error("请先上传笔记图片");
   }
 
-  const width = imgElement.naturalWidth || state.image.width;
-  const height = imgElement.naturalHeight || state.image.height;
+  const imgW = imgElement.naturalWidth || state.image.width;
+  const imgH = imgElement.naturalHeight || state.image.height;
+  const bounds = computeExpandedExportBounds(state, imgW, imgH, {
+    fontPreset: state.fontPreset,
+    compareOriginal: state.compareOriginal,
+  });
 
   const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = bounds.canvasW;
+  canvas.height = bounds.canvasH;
   const ctx = canvas.getContext("2d");
 
-  ctx.drawImage(imgElement, 0, 0, width, height);
-  const drawnCount = drawPageAnnotationsOnCanvas(ctx, state, width, height, {
+  ctx.fillStyle = bounds.hasOutside ? "#FAF6EE" : "#FFFFFF";
+  ctx.fillRect(0, 0, bounds.canvasW, bounds.canvasH);
+  ctx.save();
+  ctx.translate(bounds.offsetX, bounds.offsetY);
+  ctx.drawImage(imgElement, 0, 0, imgW, imgH);
+  const drawnCount = drawPageAnnotationsOnCanvas(ctx, state, imgW, imgH, {
     fontPreset: state.fontPreset,
     transparentBg: false,
     compareOriginal: state.compareOriginal,
     showArrows: Boolean(state.showArrows),
+    arrowMode: state.arrowMode || "auto",
   });
+  ctx.restore();
 
   const blob = await canvasToPngBlob(canvas);
   triggerBlobDownload(blob, "墨伴_批注合成.png");
-  return { width, height, drawnCount };
+  return { width: bounds.canvasW, height: bounds.canvasH, drawnCount };
 }
 
 /**
@@ -457,7 +564,7 @@ export async function exportNotebookToPdf(
   pages,
   fontPreset = "kaiti",
   onProgress = null,
-  { showArrows = false } = {}
+  { showArrows = false, arrowMode = null } = {}
 ) {
   if (!Array.isArray(pages) || pages.length === 0) {
     throw new Error("当前没有可导出的笔记页面");
@@ -479,6 +586,7 @@ export async function exportNotebookToPdf(
       fontPreset,
       maxSide: 2200,
       showArrows,
+      arrowMode,
     });
     encodedPages.push({
       filename: page.filename || `page_${i + 1}.jpg`,

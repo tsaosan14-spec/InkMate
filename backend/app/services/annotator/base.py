@@ -280,6 +280,107 @@ def sanitize_page_summary(raw_text: Any, max_len: int = 18) -> str:
     return collapsed
 
 
+def sanitize_quote(raw_quote: Any, max_len: int = 48) -> str:
+    """清洗被批注的原文短词/词组（Chain-of-Grounding 精准定位依据）。"""
+    if raw_quote is None:
+        return ""
+    collapsed = re.sub(r"\s+", " ", str(raw_quote).strip()).strip("\"'“”")
+    if len(collapsed) > max_len:
+        collapsed = collapsed[:max_len].strip()
+    return collapsed
+
+
+_DEFAULT_CLOZE_HINT_BY_CATEGORY: dict[str, str] = {
+    "correction": "易错词",
+    "supplement": "核心表达",
+    "encouragement": "亮点词组",
+    "inspiration": "关键概念",
+}
+
+
+def sanitize_cloze_hint(
+    raw_hint: Any,
+    *,
+    category: str = "supplement",
+    max_len: int = 8,
+) -> str:
+    """清洗词级挖空短提示（<=8 字），缺省时按批注类别给出贴切短提示。"""
+    collapsed = re.sub(r"\s+", " ", str(raw_hint or "").strip()).strip("\"'“”[]【】")
+    if not collapsed:
+        collapsed = _DEFAULT_CLOZE_HINT_BY_CATEGORY.get(category, "点击揭晓")
+    if len(collapsed) > max_len:
+        collapsed = collapsed[:max_len].strip()
+    return collapsed
+
+
+def derive_compact_cloze_box(anchor: Rect) -> Rect:
+    """当模型未提供 cloze_box_2d 时，从 anchor 内收紧派生一个词级紧凑挖空框（绝不盖整行）。"""
+    cw = min(anchor.w, max(0.055, min(0.14, anchor.w * 0.52)))
+    ch = min(anchor.h, max(0.024, min(0.040, anchor.h * 0.85)))
+    cx = anchor.x + max(0.0, (anchor.w - cw) * 0.35)
+    cy = anchor.y + max(0.0, (anchor.h - ch) * 0.5)
+    return Rect(cx, cy, cw, ch).clamped(0.01)
+
+
+def avoid_existing_outside_boxes(
+    new_items: list[AnnotationItem],
+    existing_annotations: list[AnnotationItem] | None,
+    min_gap: float = 0.018,
+) -> list[AnnotationItem]:
+    """当局部精批的新批注排在图外右侧时，确保与画布上已有的图外批注框零重叠。"""
+    if not new_items or not existing_annotations:
+        return list(new_items)
+
+    occupied = [
+        item.box for item in existing_annotations if getattr(item, "visible", True)
+    ]
+    if not occupied:
+        return list(new_items)
+
+    def _overlaps(a: Rect, b: Rect, pad: float) -> bool:
+        return not (
+            a.x2 + pad <= b.x
+            or b.x2 + pad <= a.x
+            or a.y2 + pad <= b.y
+            or b.y2 + pad <= a.y
+        )
+
+    from dataclasses import replace as _replace
+
+    adjusted: list[AnnotationItem] = []
+    for item in new_items:
+        box = item.box
+        if box.x < 0.98 or not any(_overlaps(box, ob, min_gap * 0.5) for ob in occupied):
+            occupied.append(box)
+            adjusted.append(item)
+            continue
+
+        # 围绕原期望 y 上下交替寻找最近无重叠空位
+        placed_box = box
+        found = False
+        for step in range(1, 36):
+            for sign in (1.0, -1.0):
+                ny = box.y + sign * step * 0.026
+                if ny < -0.10 or ny + box.h > 1.10:
+                    continue
+                cand = Rect(box.x, round(ny, 4), box.w, box.h)
+                if not any(_overlaps(cand, ob, min_gap * 0.5) for ob in occupied):
+                    placed_box = cand.clamped_canvas()
+                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            max_y2 = max((ob.y2 for ob in occupied if ob.x >= 0.95), default=0.05)
+            placed_box = Rect(
+                box.x, round(min(1.10 - box.h, max_y2 + min_gap), 4), box.w, box.h
+            ).clamped_canvas()
+
+        occupied.append(placed_box)
+        adjusted.append(_replace(item, box=placed_box))
+    return adjusted
+
+
 def normalize_crop_box(crop_box: Rect) -> Rect:
     """规范化用户框选区域，确保坐标位于 [0, 1] 且宽高不小于安全下限。"""
     x = max(0.0, min(0.96, float(crop_box.x)))
@@ -291,10 +392,10 @@ def normalize_crop_box(crop_box: Rect) -> Rect:
 
 def prepare_full_image_base64(
     image_bytes: bytes,
-    max_side: int = 1024,
-    quality: int = 82,
+    max_side: int = 896,
+    quality: int = 78,
 ) -> str:
-    """按 EXIF 方向校正后等比缩放到长边 <= max_side，转为 JPEG 并编码 base64。"""
+    """按 EXIF 方向校正后等比缩放到长边 <= 896px，转为轻巧清晰 JPEG 并编码 base64。"""
     with Image.open(io.BytesIO(image_bytes)) as img:
         img = ImageOps.exif_transpose(img).convert("RGB")
         w, h = img.size
@@ -312,10 +413,10 @@ def prepare_full_image_base64(
 def prepare_cropped_image_base64(
     image_bytes: bytes,
     crop_box: Rect,
-    max_side: int = 1024,
-    quality: int = 84,
+    max_side: int = 896,
+    quality: int = 80,
 ) -> str:
-    """按 EXIF 方向校正后精确裁剪局部高清子图，缩放长边 <= max_side 并转 JPEG base64。"""
+    """按 EXIF 方向校正后精确裁剪局部高清子图，缩放长边 <= 896px 并转 JPEG base64。"""
     norm_crop = normalize_crop_box(crop_box)
     with Image.open(io.BytesIO(image_bytes)) as img:
         img = ImageOps.exif_transpose(img).convert("RGB")
@@ -515,6 +616,26 @@ def build_draft_annotations_from_raw(
         if anchor is None:
             continue
 
+        # 解析词级精准挖空框（优先用模型给出的 cloze_box_2d，缺省时从 anchor 收紧派生）
+        raw_cloze_box2d = raw.get("cloze_box_2d")
+        if raw_cloze_box2d is not None:
+            if crop_box is not None:
+                cloze_rect = map_local_box2d_to_page_rect(raw_cloze_box2d, crop_box, paper_bounds=paper)
+            else:
+                cloze_rect = box2d_to_page_rect(raw_cloze_box2d, paper_bounds=paper)
+        else:
+            cloze_rect = None
+        if cloze_rect is None:
+            cloze_rect = derive_compact_cloze_box(anchor)
+        else:
+            if cloze_rect.w > 0.24 or cloze_rect.h > 0.065:
+                cloze_rect = Rect(
+                    cloze_rect.x,
+                    cloze_rect.y,
+                    min(cloze_rect.w, 0.22),
+                    min(cloze_rect.h, 0.055),
+                ).clamped(0.01)
+
         category = str(raw.get("category", "supplement")).strip().lower()
         if category not in CATEGORY_META:
             category = "supplement"
@@ -531,11 +652,11 @@ def build_draft_annotations_from_raw(
             item_id = f"{id_prefix}-{len(draft_items) + 1}"
 
         init_box = Rect(
-            x=min(0.70, anchor.x2 + 0.04),
+            x=1.045,
             y=anchor.y,
-            w=0.24,
-            h=0.085,
-        ).clamped(0.02)
+            w=0.35,
+            h=0.068,
+        ).clamped_canvas()
 
         draft_items.append(
             AnnotationItem(
@@ -553,6 +674,9 @@ def build_draft_annotations_from_raw(
                 source=source,
                 tags=sanitize_tags(raw.get("tags")),
                 mastery="new",
+                quote=sanitize_quote(raw.get("quote")),
+                cloze_box=cloze_rect,
+                cloze_hint=sanitize_cloze_hint(raw.get("cloze_hint"), category=category),
             )
         )
     return draft_items
@@ -589,28 +713,16 @@ def build_vision_prompt(
         )
 
     return (
-        "你是专业、言简意赅的学习伴侣「墨伴 InkMate」。"
-        "请仔细阅读这张学生手写或印刷笔记图片，"
-        "像优秀老师写在页边的精炼笔记一样，给出 4 到 6 条高质量中文批注。\n"
-        f"【学科批注重心（{subject_meta['label']}）】\n"
-        f"- {subject_meta['prompt_focus']}\n"
-        f"【批注表达风格（{style_meta['label']}）】\n"
-        f"- {style_meta['prompt_tone']}"
+        "你是「墨伴 InkMate」学习批注助手。请阅读笔记图（支持白纸黑字与黑底白字截图），输出 4~6 条精炼中文批注 JSON。\n"
+        f"【学科（{subject_meta['label']}）】{subject_meta['prompt_focus']}\n"
+        f"【风格（{style_meta['label']}）】{style_meta['prompt_tone']}"
         f"{custom_hint_block}\n"
-        "【硬性要求】\n"
-        "1. 尽量覆盖全部四种学习批注颜色语义：\n"
-        "   - correction（红纠错）：指出拼写/语法/符号/公式/概念易错点或需要订正之处；\n"
-        "   - supplement（蓝补充）：补充关键前提条件、固定搭配、延伸用法或记忆技巧；\n"
-        "   - encouragement（绿鼓励）：肯定清晰的结构整理、工整书写或准确推导思路；\n"
-        "   - inspiration（紫启发）：提出一个简短的举一反三思考题或对比联想。\n"
-        "2. 每条 text 严格控制在 12~34 个汉字，精炼自然，禁止写长篇大论或分条罗列。\n"
-        "3. 每条 box_2d 必须是紧贴对应真实文字词句的 [ymin, xmin, ymax, xmax]（0~1000 整数坐标）。\n"
-        "   严禁框选桌面背景、纸张边缘阴影、纯空白区域或活页纸打孔黑洞！\n"
-        "4. mark_type 仅限 circle / underline / wavy / check / bracket，结合批注语义合理搭配：\n"
-        "   通常纠错用 circle，补充用 underline 或 bracket，鼓励用 check，启发用 wavy。\n"
-        "5. 请额外在顶层提供 page_summary（<=18 字的一句话页面核心主题，如“英语优缺点作文与阅读匹配策略”），\n"
-        "   并在每条批注中提供 tags（1~2 个简短知识点标签数组，如 [\"同义替换\", \"议论文\"]，每条 <=10 字）。\n"
-        "6. 请严格输出符合 JSON Schema 的纯 JSON，顶层格式为 {\"page_summary\": \"...\", \"annotations\": [...]}，不要附加任何解释文字。"
+        "【核心规范】\n"
+        "1. 尽量覆盖四色：correction(红纠错)/supplement(蓝补充)/encouragement(绿鼓励)/inspiration(紫启发)，text 限 12~32 汉字。\n"
+        "2. 精准对齐（先 quote 后 box_2d）：每条先摘录原图被批注的精确短词 quote（如 \"what was similar\"），再输出紧贴该 quote 水平起止位置的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数，严禁偏移到同行其他词或桌面/打孔）。\n"
+        "3. 词级精准挖空：每条输出 cloze_box_2d [ymin,xmin,ymax,xmax]（仅框住最核心的 1~2 个关键词/可替换词/易错词，绝不盖整行！）与 cloze_hint（<=8 字，如 \"可替换词\"/\"易错时态\"/\"核心公式\"）。\n"
+        "4. mark_type 仅限 circle/underline/wavy/check/bracket；附 1~2 个简短标签 tags（<=10 字）与顶层 page_summary（<=18 字）。\n"
+        "5. 仅输出纯 JSON：{\"page_summary\":\"...\",\"annotations\":[...]}，无额外文字。"
         f"{paper_hint}"
     )
 
@@ -620,33 +732,25 @@ def build_region_vision_prompt(
     style: str = "gentle",
     custom_hint: str = "",
 ) -> str:
-    """构造面向局部放大裁剪子图的「框选精批」提示词（2~3 条深度批注）。"""
+    """构造面向局部放大裁剪子图的精简高准「框选精批」提示词（2~3 条深度批注）。"""
     _, subject_meta = get_subject_preset(subject)
     _, style_meta = get_style_preset(style)
     cleaned_hint = sanitize_custom_hint(custom_hint)
 
     custom_hint_block = ""
     if cleaned_hint:
-        custom_hint_block = (
-            f"\n【学生本次特别关注要求】\n"
-            f"- {cleaned_hint}\n"
-            f"- 请优先针对该要求深度精批。"
-        )
+        custom_hint_block = f"\n【学生特别关注】{cleaned_hint}"
 
     return (
-        "你是专业、细致的学习伴侣「墨伴 InkMate」。"
-        "这张图是学生从整页笔记中特意框选放大、希望你做「局部深度精批」的区域。\n"
-        f"【学科批注重心（{subject_meta['label']}）】\n"
-        f"- {subject_meta['prompt_focus']}\n"
-        f"【批注表达风格（{style_meta['label']}）】\n"
-        f"- {style_meta['prompt_tone']}"
+        "你是「墨伴 InkMate」。这是学生框选放大的笔记局部图，请输出 2~3 条深度中文精批 JSON。\n"
+        f"【学科（{subject_meta['label']}）】{subject_meta['prompt_focus']}\n"
+        f"【风格（{style_meta['label']}）】{style_meta['prompt_tone']}"
         f"{custom_hint_block}\n"
-        "【硬性要求】\n"
-        "1. 请针对这张局部放大图中的细节文字/公式/语句，给出 2 到 3 条高含金量的中文深度批注。\n"
-        "2. 优先给出最关键的 correction（红纠错）与 supplement（蓝补充）或 inspiration（紫启发），每条 14~36 个汉字，切中要害。\n"
-        "3. 每条 box_2d 必须是当前局部放大图坐标系下的 [ymin, xmin, ymax, xmax]（0~1000 整数），紧贴对应局部词句。\n"
-        "4. mark_type 仅限 circle / underline / wavy / check / bracket，每条可附 1~2 个简短考点标签 tags（如 [\"固定搭配\"]）。\n"
-        "5. 严格输出纯 JSON，格式为 {\"annotations\": [...]}，不要附加任何解释文字。"
+        "【规范】\n"
+        "1. 优先给出 correction(红纠错) 与 supplement(蓝补充)/inspiration(紫启发)，text 限 14~34 汉字。\n"
+        "2. 每条先输出精确原词 quote，再输出当前局部图坐标系下紧贴该词的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数）。\n"
+        "3. 输出词级挖空 cloze_box_2d（仅框住核心 1~2 词）与 cloze_hint（<=8 字）、mark_type 与 tags。\n"
+        "4. 仅输出纯 JSON：{\"annotations\":[...]}，无额外文字。"
     )
 
 

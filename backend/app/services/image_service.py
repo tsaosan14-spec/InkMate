@@ -41,14 +41,27 @@ def analyze_note_image(
         rgb = np.asarray(small_rgb_img, dtype=np.float32)
         gray = np.asarray(small_gray_img, dtype=np.float32)
 
-    # 1. 识别主体浅色纸面，估计有效纸面边界 paper_bounds 及像素级纸面掩码
-    paper_bounds, paper_mask = _estimate_paper_bounds(rgb, gray, small_gray_img)
+    # 1. 自动判别是否为黑底白字 / 深色模式截图（V1.8.0 新增）
+    is_dark_mode = _detect_dark_background(gray)
 
-    # 2. 基于纸面内加权积分图做局部自适应去阴影，提取真实细笔划字迹
-    ink_mask = _extract_local_ink_mask(gray, paper_mask)
+    # 2. 识别主体有效纸面区域 paper_bounds 及像素级纸面掩码
+    paper_bounds, paper_mask = _estimate_paper_bounds(
+        rgb,
+        gray,
+        small_gray_img,
+        is_dark_mode=is_dark_mode,
+    )
 
-    # 3. 擦除纸面边缘的活页打孔黑洞、压边黑条与孤立粗黑块
-    ink_mask = _filter_edge_artifacts_and_holes(ink_mask, gray, paper_bounds)
+    # 3. 基于纸面内加权积分图做局部自适应去阴影（深色图自动反色提取亮色文字笔划）
+    ink_mask = _extract_local_ink_mask(gray, paper_mask, is_dark_mode=is_dark_mode)
+
+    # 4. 擦除纸面边缘的活页打孔黑洞、压边黑条与孤立粗块
+    ink_mask = _filter_edge_artifacts_and_holes(
+        ink_mask,
+        gray,
+        paper_bounds,
+        is_dark_mode=is_dark_mode,
+    )
 
     # 4. 严格裁剪到 paper_bounds 内部，避免桌面背景残留进入墨迹网格
     px0 = max(0, int(math.floor(paper_bounds.x * small_w)))
@@ -124,21 +137,26 @@ def _otsu_threshold(values: np.ndarray) -> float:
     return float(np.argmax(sigma_b2))
 
 
+def _detect_dark_background(gray: np.ndarray) -> bool:
+    """判断图像是否为黑底白字 / 深色模式截图（避免误把黑桌上的白纸判为深色模式）。"""
+    median_luma = float(np.median(gray))
+    p70_luma = float(np.percentile(gray, 70))
+    return median_luma < 95.0 and p70_luma < 118.0
+
+
 def _estimate_paper_bounds(
     rgb: np.ndarray,
     gray: np.ndarray,
     small_gray_img: Image.Image,
+    *,
+    is_dark_mode: bool = False,
 ) -> tuple[Rect, np.ndarray]:
-    """估计占主体面积的浅色纸面边界框 paper_bounds 与像素级纸面掩码。
-
-    思路：
-    1. 先用局部最大值滤波抹平细笔画字迹，得到“去字背景亮度图”，
-       避免纸上的深色文字干扰纸面分割；
-    2. 结合亮度分布与低色彩饱和度，识别主体纸面；
-    3. 对干净扫描图/纯白图直接返回接近全图的 [0.02, 0.02, 0.96, 0.96]；
-    4. 对含四周深色桌面的实拍图，提取最大连通纸面并排除桌面边界。
-    """
+    """估计主体有效内容区边界框 paper_bounds 与像素级掩码（兼容白纸黑字与黑底白字截图）。"""
     h, w = gray.shape
+
+    # 深色模式 / 黑底白字截图：主体内容区域即为整张深色画布（近全图安全框）
+    if is_dark_mode:
+        return Rect(0.02, 0.02, 0.96, 0.96), np.ones((h, w), dtype=np.float32)
 
     # 局部最大值滤波（7x7）可抹平细笔划字迹，但大块深色桌面仍保持低亮度
     dilated_gray = np.asarray(
@@ -289,8 +307,13 @@ def _fill_internal_holes(mask: np.ndarray) -> np.ndarray:
     return ~ext_bg
 
 
-def _extract_local_ink_mask(gray: np.ndarray, paper_mask: np.ndarray) -> np.ndarray:
-    """利用纸面加权积分图计算局部背景亮度，消除光照阴影并提取细笔划字迹。"""
+def _extract_local_ink_mask(
+    gray: np.ndarray,
+    paper_mask: np.ndarray,
+    *,
+    is_dark_mode: bool = False,
+) -> np.ndarray:
+    """利用纸面加权积分图计算局部背景亮度，消除光照阴影并提取细笔划字迹（兼容深色模式反色文字）。"""
     h, w = gray.shape
     # 局部背景窗口约占图像宽高的 13%，既能跟踪光照阴影渐变，又不会吞掉细字迹
     half_h = max(10, int(round(h * 0.068)))
@@ -300,12 +323,17 @@ def _extract_local_ink_mask(gray: np.ndarray, paper_mask: np.ndarray) -> np.ndar
     weight_cnt = _box_sum_2d(paper_mask, half_h, half_w)
     local_bg = (weighted_sum / np.maximum(1.0, weight_cnt)).astype(np.float32)
 
-    dark_diff = np.clip(local_bg - gray, 0.0, 255.0) * paper_mask
-    paper_diffs = dark_diff[paper_mask > 0.5]
+    # 白底黑字取 local_bg - gray；黑底白字自动反色取 gray - local_bg
+    if is_dark_mode:
+        contrast_diff = np.clip(gray - local_bg, 0.0, 255.0) * paper_mask
+    else:
+        contrast_diff = np.clip(local_bg - gray, 0.0, 255.0) * paper_mask
+
+    paper_diffs = contrast_diff[paper_mask > 0.5]
     if paper_diffs.size == 0:
         return np.zeros_like(gray, dtype=np.float32)
 
-    # 纯白/无字纸面直接返回全 0 墨迹掩码，避免把微小噪点误判为文字
+    # 纯色无字页面直接返回全 0 墨迹掩码，避免把微小噪点误判为文字
     if float(np.percentile(paper_diffs, 99.2)) < 14.0:
         return np.zeros_like(gray, dtype=np.float32)
 
@@ -313,7 +341,7 @@ def _extract_local_ink_mask(gray: np.ndarray, paper_mask: np.ndarray) -> np.ndar
         17.0,
         min(42.0, float(np.percentile(paper_diffs, 93)) * 0.45 + 13.0),
     )
-    ink_mask = ((dark_diff > adaptive_thresh) & (paper_mask > 0.5)).astype(np.float32)
+    ink_mask = ((contrast_diff > adaptive_thresh) & (paper_mask > 0.5)).astype(np.float32)
     return ink_mask
 
 
@@ -321,10 +349,16 @@ def _filter_edge_artifacts_and_holes(
     ink_mask: np.ndarray,
     gray: np.ndarray,
     paper_bounds: Rect,
+    *,
+    is_dark_mode: bool = False,
 ) -> np.ndarray:
-    """过滤靠近纸张边缘的活页打孔黑洞、边缘压黑条与超大实心黑块。"""
+    """过滤靠近纸张边缘的活页打孔黑洞、边缘压边条与超大实心块。"""
     h, w = ink_mask.shape
     cleaned = ink_mask.copy()
+
+    # 深色截图无活页纸打孔黑洞，仅保留极贴边防越界清理即可，避免误擦亮色小字
+    if is_dark_mode:
+        return cleaned
 
     px0 = max(0, int(math.floor(paper_bounds.x * w)))
     px1 = min(w, int(math.ceil(paper_bounds.x2 * w)))

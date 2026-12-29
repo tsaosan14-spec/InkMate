@@ -183,34 +183,41 @@ def _rect_overlap_ratio(a: Rect, b: Rect) -> float:
 class TestCorePipeline(unittest.TestCase):
     """核心算法流水线、实拍去噪防交叉与 Mock 端到端测试。"""
 
-    def _assert_rect_valid(self, rect: Rect, label: str) -> None:
-        """断言单个矩形所有数值均为有限浮点数且严格在 [0, 1] 合理区间内。"""
+    def _assert_rect_valid(self, rect: Rect, label: str, *, allow_outside: bool = False) -> None:
+        """断言单个矩形所有数值均为有限浮点数且在合法区间内（图内 [0, 1] 或图外扩展画布）。"""
         for val in (rect.x, rect.y, rect.w, rect.h):
             self.assertFalse(math.isnan(val), f"{label} 包含 NaN")
             self.assertFalse(math.isinf(val), f"{label} 包含 Inf")
-        self.assertGreaterEqual(rect.x, 0.0, f"{label}.x 越界: {rect}")
-        self.assertGreaterEqual(rect.y, 0.0, f"{label}.y 越界: {rect}")
+        min_x, max_x = (-0.58, 1.68) if allow_outside else (0.0, 1.0)
+        min_y, max_y = (-0.12, 1.12) if allow_outside else (0.0, 1.0)
+        self.assertGreaterEqual(rect.x, min_x - 1e-6, f"{label}.x 越界: {rect}")
+        self.assertGreaterEqual(rect.y, min_y - 1e-6, f"{label}.y 越界: {rect}")
         self.assertGreater(rect.w, 0.0, f"{label}.w 必须大于 0: {rect}")
         self.assertGreater(rect.h, 0.0, f"{label}.h 必须大于 0: {rect}")
-        self.assertLessEqual(rect.x2, 1.0 + 1e-6, f"{label}.x2 超出 1.0: {rect}")
-        self.assertLessEqual(rect.y2, 1.0 + 1e-6, f"{label}.y2 超出 1.0: {rect}")
+        self.assertLessEqual(rect.x2, max_x + 1e-6, f"{label}.x2 超出 {max_x}: {rect}")
+        self.assertLessEqual(rect.y2, max_y + 1e-6, f"{label}.y2 超出 {max_y}: {rect}")
 
-    def _assert_strokes_valid(self, strokes: list[Stroke], label: str) -> None:
-        """断言笔迹点列非空、无 NaN/Inf 且全部坐标处于 [0, 1] 范围内。"""
+    def _assert_strokes_valid(
+        self, strokes: list[Stroke], label: str, *, allow_outside: bool = False
+    ) -> None:
+        """断言笔迹点列非空、无 NaN/Inf 且全部坐标处于合法范围内。"""
         self.assertTrue(len(strokes) >= 1, f"{label} 至少应包含 1 条笔迹")
         for s_idx, stroke in enumerate(strokes):
             self.assertGreaterEqual(len(stroke.points), 2, f"{label} 第 {s_idx} 条笔迹点数过少")
             self.assertFalse(math.isnan(stroke.width), f"{label} 线宽为 NaN")
             self.assertFalse(math.isnan(stroke.opacity), f"{label} 透明度为 NaN")
+            is_ext = allow_outside and str(stroke.kind).startswith("arrow")
+            min_x, max_x = (-0.65, 1.75) if is_ext else (0.0, 1.0)
+            min_y, max_y = (-0.15, 1.15) if is_ext else (0.0, 1.0)
             for p_idx, pt in enumerate(stroke.points):
                 self.assertEqual(len(pt), 2, f"{label} 第 {s_idx} 条笔迹第 {p_idx} 点维度错误")
                 px, py = pt[0], pt[1]
                 self.assertFalse(math.isnan(px) or math.isnan(py), f"{label} 笔迹点出现 NaN")
                 self.assertFalse(math.isinf(px) or math.isinf(py), f"{label} 笔迹点出现 Inf")
-                self.assertGreaterEqual(px, 0.0, f"{label} 笔迹点 x<0: {px}")
-                self.assertLessEqual(px, 1.0, f"{label} 笔迹点 x>1: {px}")
-                self.assertGreaterEqual(py, 0.0, f"{label} 笔迹点 y<0: {py}")
-                self.assertLessEqual(py, 1.0, f"{label} 笔迹点 y>1: {py}")
+                self.assertGreaterEqual(px, min_x - 1e-6, f"{label} 笔迹点 x<{min_x}: {px}")
+                self.assertLessEqual(px, max_x + 1e-6, f"{label} 笔迹点 x>{max_x}: {px}")
+                self.assertGreaterEqual(py, min_y - 1e-6, f"{label} 笔迹点 y<{min_y}: {py}")
+                self.assertLessEqual(py, max_y + 1e-6, f"{label} 笔迹点 y>{max_y}: {py}")
 
     def test_end_to_end_pipeline_and_avoidance(self) -> None:
         """端到端跑通图像分析 -> Mock 生成 -> 避让重排 -> 笔迹生成，验证四色与避让效果。"""
@@ -234,8 +241,8 @@ class TestCorePipeline(unittest.TestCase):
             f"未覆盖全部四色类别，期望包含 {expected_categories}，实际为 {actual_categories}",
         )
 
-        # 显式串联 layout_annotations -> build_strokes_for_annotation 验证向后兼容签名与重排链路
-        relayout_items = layout_annotations(mock_items, analysis.ink_grid)
+        # 显式串联 layout_annotations(..., prefer_margin_outside=False) 验证图内避让重排链路
+        relayout_items = layout_annotations(mock_items, analysis.ink_grid, prefer_margin_outside=False)
         self.assertEqual(len(relayout_items), len(mock_items))
 
         final_items: list[AnnotationItem] = []
@@ -306,9 +313,14 @@ class TestCorePipeline(unittest.TestCase):
                     f"内容区 #{idx} 误检命中左侧第 {h_idx + 1} 个活页打孔黑洞: {region}",
                 )
 
-        # c) 跑通 Mock + layout_annotations(..., paper_bounds=pb)，验证纸面内落位、不压字、短箭头与零交叉
+        # c) 跑通 Mock + layout_annotations(..., paper_bounds=pb, prefer_margin_outside=False)，验证图内避让、不压字、短箭头与零交叉
         mock_items = MockAnnotator().generate(analysis)
-        laid_out = layout_annotations(mock_items, analysis.ink_grid, paper_bounds=pb)
+        laid_out = layout_annotations(
+            mock_items,
+            analysis.ink_grid,
+            paper_bounds=pb,
+            prefer_margin_outside=False,
+        )
         self.assertGreaterEqual(len(laid_out), 4)
 
         segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
@@ -398,8 +410,8 @@ class TestCorePipeline(unittest.TestCase):
 
         for item in items:
             self._assert_rect_valid(item.anchor, f"blank.{item.id}.anchor")
-            self._assert_rect_valid(item.box, f"blank.{item.id}.box")
-            self._assert_strokes_valid(item.strokes, f"blank.{item.id}.strokes")
+            self._assert_rect_valid(item.box, f"blank.{item.id}.box", allow_outside=True)
+            self._assert_strokes_valid(item.strokes, f"blank.{item.id}.strokes", allow_outside=True)
 
     def test_mock_annotator_subject_style_and_hint_differentiation(self) -> None:
         """验证 MockAnnotator 切换不同学科/风格/自定义要求时产出差异化四色批注且无越界。"""
@@ -414,8 +426,8 @@ class TestCorePipeline(unittest.TestCase):
             self.assertTrue(expected_categories.issubset({it.category for it in items}))
             for it in items:
                 self._assert_rect_valid(it.anchor, f"{subject}.{it.id}.anchor")
-                self._assert_rect_valid(it.box, f"{subject}.{it.id}.box")
-                self._assert_strokes_valid(it.strokes, f"{subject}.{it.id}.strokes")
+                self._assert_rect_valid(it.box, f"{subject}.{it.id}.box", allow_outside=True)
+                self._assert_strokes_valid(it.strokes, f"{subject}.{it.id}.strokes", allow_outside=True)
             texts_by_subject[subject] = tuple(it.text for it in items)
 
         # 断言 english / math / cs / humanities / general 彼此产出明显差异化文案

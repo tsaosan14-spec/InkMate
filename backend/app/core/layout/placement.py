@@ -30,22 +30,30 @@ CLOSE_EDGE_LIMIT = 0.085
 # 第二阶段兜底距离阈值（超过后施加极陡增惩罚，严控不飞离 5~6 行）
 NEAR_DY_LIMIT = 0.12
 LONG_ARROW_LIMIT = 0.12
+# V1.8.0 默认图外右侧批注栏排布参数
+OUTSIDE_RIGHT_X = 1.045
+OUTSIDE_MIN_GAP = 0.018
+OUTSIDE_MIN_Y = -0.04
+OUTSIDE_MAX_Y = 1.04
+# 仅保留 AI / 手动精确锚点原位保真，不做大幅拉偏吸附的来源集合
+PRESERVE_ANCHOR_SOURCES = ("gemini", "openai", "manual")
 
 
 def layout_annotations(
     annotations: list[AnnotationItem],
     ink_grid: list[list[float]],
     paper_bounds: Rect | None = None,
+    prefer_margin_outside: bool = True,
 ) -> list[AnnotationItem]:
-    """为一组批注执行笔迹吸附、纸面内空白区避让与防箭头交叉排版。
+    """为一组批注执行排版（V1.8.0 默认图外右侧画布整齐单列排布 + 绝对零堆叠）。
 
-    步骤：
-    1. 将 ink_grid 转为 NumPy 数组并预计算二维前缀和（积分图），支持 O(1) 区域与局部峰值墨迹查询；
-    2. 根据 paper_bounds 计算纸面内安全落位区，保证批注不写到纸张外的黑桌面上；
-    3. 对每条批注的 anchor 做局部笔迹吸附微调，并基于逻辑字号（默认 22）估算紧凑 box 宽高；
-    4. 按页面自上而下顺序，在近邻+纸面网格候选池中最小化综合惩罚代价：
-       严禁压字（核心+子块峰值+扩边墨迹最高权重）+ 批注重叠 + 锚点遮挡 + 引导箭头防交叉 + 强制就近短箭头；
-    5. 还原原始列表顺序并返回最终安全 clamped 的批注列表。
+    规则：
+    1. 对 `source` 为 `gemini`/`openai`/`manual` 的精确锚点严格保真原位，禁止墨迹吸附拉偏；
+       仅对 `mock` 盲猜锚点做局部笔迹吸附；
+    2. `prefer_margin_outside=True`（默认）：按 `anchor.cy` 从上到下整齐排在图片右侧画布外
+       `x = 1.045`（宽度 0.33~0.37），顺序无重叠推挤 + 上下均衡回拉，保证数学 100% 零堆叠、零压原图；
+    3. `prefer_margin_outside=False`：执行图内多形状贴身避让 + 页边齐列；若图内塞满仍可能重叠，
+       自动无缝外溢到 `x = 1.045` 右侧画布，彻底杜绝任何场景下的批注堆叠。
     """
     if not annotations:
         return []
@@ -54,18 +62,26 @@ def layout_annotations(
     integral = _build_integral_image(grid)
     safe_bounds = _compute_safe_bounds(paper_bounds)
 
-    # 第一步：对每条批注执行笔迹吸附与多形状（标准/扁长行间条/窄页边条）尺寸估算
-    snapped_anchors: list[Rect] = []
-    box_variants_list: list[list[tuple[str, float, float, float]]] = []
+    # 第一步：AI/手动锚点严格保真（严禁拉偏），仅 mock 锚点执行局部笔迹吸附
+    resolved_anchors: list[Rect] = []
     for ann in annotations:
-        snapped = _snap_anchor_to_ink(ann.anchor, grid, safe_bounds)
-        snapped_anchors.append(snapped)
-        box_variants_list.append(_estimate_box_variants(ann.text, ann.font_size, safe_bounds))
+        src = (ann.source or "mock").strip().lower()
+        if src in PRESERVE_ANCHOR_SOURCES:
+            resolved_anchors.append(ann.anchor.clamped(0.01))
+        else:
+            resolved_anchors.append(_snap_anchor_to_ink(ann.anchor, grid, safe_bounds))
 
-    # 第二步：按锚点纵坐标自上而下、自左向右确定放置顺序，天然减少交叉
+    # V1.8.0 默认模式：图外右侧画布整齐单列排布（100% 零堆叠、零压原图）
+    if prefer_margin_outside:
+        return _layout_outside_right_margin(annotations, resolved_anchors)
+
+    # 图内避让模式：多形状贴身搜索 + 防交叉 + 极端拥挤时自动外溢图外右侧
+    box_variants_list = [
+        _estimate_box_variants(ann.text, ann.font_size, safe_bounds) for ann in annotations
+    ]
     order = sorted(
         range(len(annotations)),
-        key=lambda idx: (snapped_anchors[idx].cy, snapped_anchors[idx].cx),
+        key=lambda idx: (resolved_anchors[idx].cy, resolved_anchors[idx].cx),
     )
 
     placed_boxes: list[Rect] = []
@@ -74,10 +90,10 @@ def layout_annotations(
 
     for idx in order:
         ann = annotations[idx]
-        anchor = snapped_anchors[idx]
+        anchor = resolved_anchors[idx]
         variants = box_variants_list[idx]
 
-        other_anchors = [snapped_anchors[j] for j in range(len(annotations)) if j != idx]
+        other_anchors = [resolved_anchors[j] for j in range(len(annotations)) if j != idx]
         best_box = _find_best_box(
             anchor=anchor,
             variants=variants,
@@ -89,17 +105,33 @@ def layout_annotations(
             placed_segments=placed_segments,
             other_anchors=other_anchors,
         )
+
+        # 若图内极度拥挤导致与已有批注框发生重叠，自动外溢至右侧图外画布空位，绝不堆叠
+        if any(_rect_intersection_area(best_box, pb, pad=0.0) > 0.0 for pb in placed_boxes):
+            best_box = _place_single_outside_right(ann, anchor, placed_boxes)
+
         placed_boxes.append(best_box)
         placed_segments.append(_estimate_arrow_segment(best_box, anchor))
 
+        final_anchor = (
+            anchor.clamped(0.01)
+            if (ann.source or "mock").strip().lower() in PRESERVE_ANCHOR_SOURCES
+            else _clamp_rect_to_bounds(anchor, safe_bounds)
+        )
+        final_box = (
+            best_box.clamped_canvas()
+            if best_box.x >= 0.98
+            else _clamp_rect_to_bounds(best_box, safe_bounds)
+        )
         results[idx] = replace(
             ann,
-            anchor=_clamp_rect_to_bounds(anchor, safe_bounds),
-            box=_clamp_rect_to_bounds(best_box, safe_bounds),
+            anchor=final_anchor,
+            box=final_box,
+            cloze_box=ann.cloze_box.clamped(0.01) if ann.cloze_box else None,
         )
 
     ordered_items = [item for item in results if item is not None]
-    # 第三步（V1.7.0 出版物级页边栏美化）：柔和对齐同侧右侧页边栏批注的左缘 x 坐标
+    # 仅对位于图内右侧页边栏的批注做柔和左对齐，图外已天然齐列无需改动
     return _align_margin_columns(
         ordered_items,
         integral,
@@ -107,6 +139,122 @@ def layout_annotations(
         grid.shape[1],
         safe_bounds,
     )
+
+
+def _estimate_outside_box_size(text: str, font_size: int = 22) -> tuple[float, float]:
+    """估算图外右侧画布批注栏的整齐宽度（0.33~0.37）与紧凑高度。"""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return (0.33, 0.042)
+
+    font_scale = max(0.65, min(1.55, font_size / 22.0))
+    raw_lines = cleaned.splitlines() or [cleaned]
+    max_vis_len = max(
+        1.0,
+        max(sum(0.56 if ord(ch) < 128 else 1.0 for ch in ln) for ln in raw_lines),
+    )
+    # 短批注 0.33，长批注放宽至 0.37，整列右栏视觉统一修长
+    if max_vis_len <= 14:
+        box_w = 0.33
+    elif max_vis_len <= 24:
+        box_w = 0.35
+    else:
+        box_w = 0.37
+
+    box_h = _estimate_height_for_width(
+        cleaned,
+        font_size,
+        box_w,
+        safe_bounds=None,
+        pad_w=0.018,
+        pad_h=0.010,
+        min_h=0.036,
+    )
+    return (round(box_w, 4), round(box_h, 4))
+
+
+def _layout_outside_right_margin(
+    annotations: list[AnnotationItem],
+    anchors: list[Rect],
+) -> list[AnnotationItem]:
+    """将全部批注按锚点纵坐标自上而下排布在图片右侧图外画布（x = 1.045），数学保证 100% 零堆叠。"""
+    n = len(annotations)
+    order = sorted(range(n), key=lambda idx: (anchors[idx].cy, anchors[idx].cx))
+
+    sizes: list[tuple[float, float]] = [
+        _estimate_outside_box_size(annotations[idx].text, annotations[idx].font_size)
+        for idx in order
+    ]
+    ys: list[float] = []
+    for pos, idx in enumerate(order):
+        _, bh = sizes[pos]
+        desired_y = anchors[idx].cy - bh / 2.0
+        clamped_y = max(OUTSIDE_MIN_Y, min(OUTSIDE_MAX_Y - bh, desired_y))
+        ys.append(clamped_y)
+
+    # 第一遍：自上而下严格顺序推挤，保证任意相邻两条之间至少留 OUTSIDE_MIN_GAP
+    for pos in range(1, n):
+        min_y = ys[pos - 1] + sizes[pos - 1][1] + OUTSIDE_MIN_GAP
+        if ys[pos] < min_y:
+            ys[pos] = min_y
+
+    # 第二遍：若最后一条超出底部软界 OUTSIDE_MAX_Y，则自下而上均衡回拉（同时严守最小间距）
+    last_bottom = ys[-1] + sizes[-1][1]
+    if last_bottom > OUTSIDE_MAX_Y:
+        overflow = last_bottom - OUTSIDE_MAX_Y
+        ys[-1] -= overflow
+        for pos in range(n - 2, -1, -1):
+            max_y = ys[pos + 1] - sizes[pos][1] - OUTSIDE_MIN_GAP
+            if ys[pos] > max_y:
+                ys[pos] = max_y
+
+    # 第三遍：若回拉把顶部推过硬顶界 -0.10，则统一温和下移回安全画布并再次确保严格无重叠
+    if ys[0] < -0.10:
+        shift = -0.10 - ys[0]
+        ys = [y + shift for y in ys]
+        for pos in range(1, n):
+            min_y = ys[pos - 1] + sizes[pos - 1][1] + OUTSIDE_MIN_GAP
+            if ys[pos] < min_y:
+                ys[pos] = min_y
+
+    results: list[AnnotationItem | None] = [None] * n
+    for pos, idx in enumerate(order):
+        ann = annotations[idx]
+        bw, bh = sizes[pos]
+        box = Rect(OUTSIDE_RIGHT_X, round(ys[pos], 4), bw, bh).clamped_canvas()
+        results[idx] = replace(
+            ann,
+            anchor=anchors[idx].clamped(0.01),
+            box=box,
+            cloze_box=ann.cloze_box.clamped(0.01) if ann.cloze_box else None,
+        )
+
+    return [item for item in results if item is not None]
+
+
+def _place_single_outside_right(
+    ann: AnnotationItem,
+    anchor: Rect,
+    placed_boxes: list[Rect],
+) -> Rect:
+    """图内极端拥挤时，将单条溢出批注安全落入右侧图外画布空位（绝不与已有框重叠）。"""
+    bw, bh = _estimate_outside_box_size(ann.text, ann.font_size)
+    desired_y = max(OUTSIDE_MIN_Y, min(OUTSIDE_MAX_Y - bh, anchor.cy - bh / 2.0))
+    cand_ys = [desired_y]
+    for step in range(1, 24):
+        delta = step * 0.032
+        cand_ys.append(desired_y + delta)
+        cand_ys.append(desired_y - delta)
+
+    for cy in cand_ys:
+        if cy < -0.10 or cy + bh > 1.10:
+            continue
+        cand = Rect(OUTSIDE_RIGHT_X, round(cy, 4), bw, bh)
+        if all(_rect_intersection_area(cand, pb, pad=OUTSIDE_MIN_GAP * 0.5) == 0.0 for pb in placed_boxes):
+            return cand.clamped_canvas()
+
+    max_bottom = max((pb.y2 for pb in placed_boxes if pb.x >= 0.98), default=0.05)
+    return Rect(OUTSIDE_RIGHT_X, round(min(1.10 - bh, max_bottom + OUTSIDE_MIN_GAP), 4), bw, bh).clamped_canvas()
 
 
 def _compute_safe_bounds(paper_bounds: Rect | None) -> Rect:

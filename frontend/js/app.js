@@ -13,6 +13,7 @@ import {
   MIN_FONT_SIZE,
   clamp,
   getFontFamilyByPreset,
+  isAnnotationOutsideImage,
   normalizeTags,
   store,
 } from "./state.js";
@@ -86,7 +87,6 @@ const dom = {
   inputImportProject: document.getElementById("input-import-project"),
 
   layerToggles: document.getElementById("layer-toggles"),
-  btnCompareOriginal: document.getElementById("btn-compare-original"),
   btnSplitCompare: document.getElementById("btn-split-compare"),
   btnClozeMode: document.getElementById("btn-cloze-mode"),
   btnUndo: document.getElementById("btn-undo"),
@@ -122,13 +122,15 @@ const dom = {
   canvasViewport: document.getElementById("canvas-viewport"),
   dragOverlay: document.getElementById("drag-overlay"),
   emptyDropzone: document.getElementById("empty-dropzone"),
+  splitOriginalPane: document.getElementById("split-original-pane"),
+  splitOriginalScroll: document.getElementById("split-original-scroll"),
+  splitOriginalCanvas: document.getElementById("split-original-canvas"),
+  splitOriginalImg: document.getElementById("split-original-img"),
   stageScroll: document.getElementById("stage-scroll"),
   stageWrapper: document.getElementById("stage-wrapper"),
   stageCanvas: document.getElementById("stage-canvas"),
   noteImage: document.getElementById("note-image"),
   annotationSvg: document.getElementById("annotation-svg"),
-  splitCompareBar: document.getElementById("split-compare-bar"),
-  splitCompareHandle: document.getElementById("split-compare-handle"),
   inlineEditorOverlay: document.getElementById("inline-editor-overlay"),
   inlineEditorTextarea: document.getElementById("inline-editor-textarea"),
   // V1.4.0 选中批注就地悬浮微工具条（V1.5.0 扩展多选批量模式）
@@ -212,7 +214,9 @@ const dom = {
   btnSendFollowup: document.getElementById("btn-send-followup"),
   inputGlobalSearch: document.getElementById("input-global-search"),
   btnClearSearch: document.getElementById("btn-clear-search"),
+  tagFilterWrap: document.getElementById("tag-filter-wrap"),
   tagFilterBar: document.getElementById("tag-filter-bar"),
+  btnToggleTags: document.getElementById("btn-toggle-tags"),
   listSectionTitle: document.getElementById("list-section-title"),
   annotationList: document.getElementById("annotation-list"),
 
@@ -328,13 +332,14 @@ async function apiFollowup(payload) {
   return res.json();
 }
 
-async function apiRelayoutNotes(imageId, annotations) {
+async function apiRelayoutNotes(imageId, annotations, { preferMarginOutside = true } = {}) {
   const res = await fetch("/api/notes/relayout", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       image_id: imageId,
       annotations,
+      prefer_margin_outside: Boolean(preferMarginOutside),
     }),
   });
   if (!res.ok) throw new Error(await parseErrorDetail(res, "智能重排失败"));
@@ -435,17 +440,17 @@ let mobileSessionId = null;
 let mobilePollTimer = null;
 let isMobileFetchingImage = false;
 
-// 高频手势与 V2.4 专注/分屏/搜索状态
+// 高频手势与 V1.8.0 专注/并排分屏/搜索/分类标签状态
 let isSpaceDown = false;
 let panDragState = null;
-let isHoldingCompareKey = false;
-let compareStateBeforeHold = false;
+let splitOrigPanState = null;
 let isFocusMode = false;
 let isSplitCompareActive = false;
-let splitRatio = 50; // 0 ~ 100 百分比
-let isDraggingSplitBar = false;
+let isSyncingSplitScroll = false;
 let globalSearchQuery = "";
 let activeTagFilter = ""; // V3.0 跨页考点标签筛选
+let isTagsExpanded = false; // V1.8.0 右侧分类标签栏默认单行折叠
+let hasShownOutsideArrowHint = false;
 let contextMenuTargetId = null;
 // V1.4.0 / V1.5.0 悬浮微工具条、迷你小地图、页卡拖拽排序与布局记忆状态
 const PAGE_DRAG_MIME = "application/x-inkmate-page-index";
@@ -541,12 +546,12 @@ const renderer = new AnnotationRenderer(dom.annotationSvg, {
       { recordHistory: true, reason: "annotations" }
     );
   },
-  onBoxResizeEnd(id, newBox, newStrokes) {
-    store.updateAnnotation(
-      id,
-      { box: newBox, strokes: newStrokes },
-      { recordHistory: true, reason: "annotations" }
-    );
+  onBoxResizeEnd(id, newBox, newStrokes, nextFontSize) {
+    const patch = { box: newBox, strokes: newStrokes };
+    if (typeof nextFontSize === "number" && Number.isFinite(nextFontSize)) {
+      patch.font_size = clamp(Math.round(nextFontSize), MIN_FONT_SIZE, MAX_FONT_SIZE);
+    }
+    store.updateAnnotation(id, patch, { recordHistory: true, reason: "annotations" });
   },
   onBoxRotateEnd(id, newRotation) {
     store.updateAnnotation(
@@ -1022,14 +1027,24 @@ function commitPendingNudgeHistory() {
   }
 }
 
-// ==================== 画布尺寸、缩放适配与 V1.4.0 悬浮微工具条 / 小地图同步 ====================
+// ==================== 画布尺寸、缩放适配与 V1.4.0/V1.8.0 图外适应 / 悬浮微工具条 / 小地图同步 ====================
+function pageHasOutsideAnnotations(state = store.state) {
+  return (state.annotations || []).some(
+    (ann) => ann && ann.visible !== false && isAnnotationOutsideImage(ann.box)
+  );
+}
+
 function computeFitZoom() {
   const { image } = store.state;
   if (!image || !image.width || !image.height) return 1;
-  const rect = dom.canvasViewport.getBoundingClientRect();
-  const availW = Math.max(240, rect.width - 80);
-  const availH = Math.max(240, rect.height - 110);
-  const fitRatio = Math.min(availW / image.width, availH / image.height, 1.15);
+  const rect = isSplitCompareActive
+    ? dom.stageScroll.getBoundingClientRect()
+    : dom.canvasViewport.getBoundingClientRect();
+  const hasOutside = pageHasOutsideAnnotations(store.state);
+  const effectiveW = hasOutside ? image.width * 1.44 : image.width;
+  const availW = Math.max(220, rect.width - (isSplitCompareActive ? 44 : 80));
+  const availH = Math.max(220, rect.height - 104);
+  const fitRatio = Math.min(availW / effectiveW, availH / image.height, 1.15);
   return Math.max(0.25, Math.floor(fitRatio * 20) / 20);
 }
 
@@ -1051,6 +1066,7 @@ function zoomToAtPoint(nextZoom, evt) {
   const newPointClientY = newCanvasRect.top + imgY * targetZoom;
   dom.stageScroll.scrollLeft += newPointClientX - evt.clientX;
   dom.stageScroll.scrollTop += newPointClientY - evt.clientY;
+  syncSplitScrollFromAnnotated();
   scheduleStageOverlaySync();
 }
 
@@ -1060,6 +1076,9 @@ function applyStageZoom(state) {
   const scaledH = Math.round(state.image.height * state.zoom);
   dom.stageCanvas.style.width = `${scaledW}px`;
   dom.stageCanvas.style.height = `${scaledH}px`;
+  dom.splitOriginalCanvas.style.width = `${scaledW}px`;
+  dom.splitOriginalCanvas.style.height = `${scaledH}px`;
+  dom.stageScroll.classList.toggle("has-outside-notes", pageHasOutsideAnnotations(state));
   dom.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
   scheduleStageOverlaySync();
 }
@@ -1067,6 +1086,20 @@ function applyStageZoom(state) {
 function fitCanvasToViewport() {
   if (!store.state.image) return;
   store.setZoom(computeFitZoom());
+  // 存在右侧图外批注栏时，轻柔滚动让「左原图 + 右批注栏」整体居中展示
+  if (pageHasOutsideAnnotations(store.state)) {
+    requestAnimationFrame(() => {
+      const sc = dom.stageScroll;
+      const canvasRect = dom.stageCanvas.getBoundingClientRect();
+      const scRect = sc.getBoundingClientRect();
+      const contentWidth = canvasRect.width * 1.44;
+      const desiredOffset = (scRect.width - contentWidth) / 2;
+      const targetScrollLeft = sc.scrollLeft + (canvasRect.left - scRect.left - Math.max(24, desiredOffset));
+      sc.scrollLeft = Math.max(0, targetScrollLeft);
+      syncSplitScrollFromAnnotated();
+      scheduleStageOverlaySync();
+    });
+  }
 }
 
 /** 合并同帧内的微工具条与迷你小地图定位重算，保持 60fps 零抖动 */
@@ -1358,6 +1391,7 @@ function buildClipboardImageFilename(mimeType) {
 function syncActivePageStage(state, { refit = true } = {}) {
   if (!state.image) {
     dom.noteImage.removeAttribute("src");
+    dom.splitOriginalImg.removeAttribute("src");
     dom.minimapImg.removeAttribute("src");
     scheduleStageOverlaySync();
     return;
@@ -1365,6 +1399,9 @@ function syncActivePageStage(state, { refit = true } = {}) {
   const nextSrc = state.image.objectUrl || "";
   if (dom.noteImage.src !== nextSrc && nextSrc) {
     dom.noteImage.src = nextSrc;
+  }
+  if (dom.splitOriginalImg.src !== nextSrc && nextSrc) {
+    dom.splitOriginalImg.src = nextSrc;
   }
   if (nextSrc && dom.minimapImg.src !== nextSrc) {
     dom.minimapImg.src = nextSrc;
@@ -1972,7 +2009,8 @@ async function handleSmartRelayout() {
   try {
     const result = await apiRelayoutNotes(
       image.image_id || "",
-      annotations.map(({ followups: _ignore, ...rest }) => rest)
+      annotations.map(({ followups: _ignore, ...rest }) => rest),
+      { preferMarginOutside: true }
     );
     if (Array.isArray(result?.annotations)) {
       const followupById = new Map(annotations.map((a) => [a.id, a.followups || []]));
@@ -2335,12 +2373,21 @@ function closeBackupModal() {
   dom.backupModal.classList.add("hidden");
 }
 
-// ==================== V2.4 全屏专注模式、卷帘分屏对比与平滑聚焦 ====================
-function setFocusMode(enabled) {
+// ==================== V1.8.0 浏览器真全屏专注模式、左右并排双图分屏与平滑聚焦 ====================
+function setFocusMode(enabled, { skipFullscreenApi = false } = {}) {
   isFocusMode = Boolean(enabled);
   dom.appShell.classList.toggle("is-focus-mode", isFocusMode);
   dom.btnFocusMode.classList.toggle("is-active", isFocusMode);
   dom.btnExitFocus.classList.toggle("hidden", !isFocusMode);
+
+  if (!skipFullscreenApi) {
+    if (isFocusMode && !document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else if (!isFocusMode && document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
   if (store.state.image) {
     requestAnimationFrame(() => {
       applyStageZoom(store.state);
@@ -2349,16 +2396,42 @@ function setFocusMode(enabled) {
   }
 }
 
+/** 左右并排双图分屏：双向实时同步滚动位置（防递归死循环） */
+function syncSplitScrollFromAnnotated() {
+  if (!isSplitCompareActive || isSyncingSplitScroll) return;
+  isSyncingSplitScroll = true;
+  dom.splitOriginalScroll.scrollLeft = dom.stageScroll.scrollLeft;
+  dom.splitOriginalScroll.scrollTop = dom.stageScroll.scrollTop;
+  requestAnimationFrame(() => {
+    isSyncingSplitScroll = false;
+  });
+}
+
+function syncSplitScrollFromOriginal() {
+  if (!isSplitCompareActive || isSyncingSplitScroll) return;
+  isSyncingSplitScroll = true;
+  dom.stageScroll.scrollLeft = dom.splitOriginalScroll.scrollLeft;
+  dom.stageScroll.scrollTop = dom.splitOriginalScroll.scrollTop;
+  scheduleStageOverlaySync();
+  requestAnimationFrame(() => {
+    isSyncingSplitScroll = false;
+  });
+}
+
 function applySplitCompareUI() {
   const canShow = isSplitCompareActive && Boolean(store.state.image) && !store.state.compareOriginal;
   dom.btnSplitCompare.classList.toggle("is-active", canShow);
-  dom.splitCompareBar.classList.toggle("hidden", !canShow);
-  if (canShow) {
-    const pct = clamp(splitRatio, 0, 100);
-    dom.splitCompareBar.style.left = `${pct.toFixed(2)}%`;
-    dom.annotationSvg.style.clipPath = `inset(0 0 0 ${pct.toFixed(2)}%)`;
-  } else {
-    dom.annotationSvg.style.clipPath = "";
+  dom.canvasViewport.classList.toggle("is-split-side-by-side", canShow);
+  dom.splitOriginalPane.classList.toggle("hidden", !canShow);
+  if (canShow && store.state.image) {
+    const nextSrc = store.state.image.objectUrl || dom.noteImage.src || "";
+    if (nextSrc && dom.splitOriginalImg.src !== nextSrc) {
+      dom.splitOriginalImg.src = nextSrc;
+    }
+    const scaledW = Math.round(store.state.image.width * store.state.zoom);
+    const scaledH = Math.round(store.state.image.height * store.state.zoom);
+    dom.splitOriginalCanvas.style.width = `${scaledW}px`;
+    dom.splitOriginalCanvas.style.height = `${scaledH}px`;
   }
 }
 
@@ -2368,6 +2441,12 @@ function setSplitCompareActive(enabled) {
     store.setCompareOriginal(false);
   }
   applySplitCompareUI();
+  if (store.state.image) {
+    requestAnimationFrame(() => {
+      fitCanvasToViewport();
+      syncSplitScrollFromAnnotated();
+    });
+  }
 }
 
 /** 点击右侧列表或跨页搜索命中项后，平滑滚动居中聚焦到对应批注 */
@@ -2434,7 +2513,6 @@ function syncToolbarState(state) {
   dom.btnExportProject.disabled = !hasPages || state.isLoading;
   dom.btnBackupSave.disabled = !hasPages || state.isLoading;
   dom.btnBackupSaveNow.disabled = !hasPages || state.isLoading;
-  dom.btnCompareOriginal.disabled = !hasImage;
   dom.btnSplitCompare.disabled = !hasImage;
   dom.btnClozeMode.disabled = !hasImage || !hasAnnotations || state.isLoading;
   dom.btnReanalyze.disabled = !hasImage || state.isLoading;
@@ -2457,10 +2535,21 @@ function syncToolbarState(state) {
   dom.btnStrokeMedium.classList.toggle("is-active", state.drawWidthLevel === "medium");
   dom.btnStrokeThick.classList.toggle("is-active", state.drawWidthLevel === "thick");
 
-  dom.btnCompareOriginal.classList.toggle("is-active", state.compareOriginal);
   dom.btnClozeMode.classList.toggle("is-active", Boolean(state.clozeMode));
-  dom.btnToggleArrows.classList.toggle("is-active", Boolean(state.showArrows));
+
+  // V1.8.0 同步三态引导线按钮文案与高亮态（智能 / 全显 / 隐藏）
+  const arrowMode = state.arrowMode || (state.showArrows ? "all" : "auto");
+  const arrowLabels = { auto: "引导线: 智能", all: "引导线: 全显", none: "引导线: 隐藏" };
+  const arrowSpan = dom.btnToggleArrows.querySelector("span");
+  if (arrowSpan) {
+    arrowSpan.textContent = arrowLabels[arrowMode] || "引导线: 智能";
+  } else {
+    dom.btnToggleArrows.textContent = arrowLabels[arrowMode] || "引导线: 智能";
+  }
+  dom.btnToggleArrows.classList.toggle("is-active", arrowMode === "all");
+
   dom.stageScroll.classList.toggle("can-pan", hasImage && state.activeTool === "select");
+  dom.stageScroll.classList.toggle("has-outside-notes", hasImage && pageHasOutsideAnnotations(state));
   dom.compareBanner.classList.toggle("hidden", !hasImage || !state.compareOriginal);
 
   // V3.0 挖空自测悬浮状态条进度同步
@@ -2565,18 +2654,27 @@ function syncInspector(state) {
     syncFollowupControls();
   }
 
-  // V3.0 渲染跨页考点标签筛选条
+  // V1.8.0 跨页考点标签栏：默认单行紧凑（绝不铺 9 行挤没列表），展开后按四色分类清晰展示
   const allTags = store.getAllNotebookTags();
   if (activeTagFilter && !allTags.some((t) => t.tag === activeTagFilter)) {
     activeTagFilter = "";
   }
   if (allTags.length === 0) {
-    dom.tagFilterBar.classList.add("hidden");
+    dom.tagFilterWrap.classList.add("hidden");
     dom.tagFilterBar.replaceChildren();
+    dom.btnToggleTags.classList.add("hidden");
   } else {
-    dom.tagFilterBar.classList.remove("hidden");
-    const tagFrag = document.createDocumentFragment();
-    for (const { tag, count } of allTags) {
+    dom.tagFilterWrap.classList.remove("hidden");
+    dom.tagFilterBar.classList.toggle("is-compact", !isTagsExpanded);
+    dom.tagFilterBar.classList.toggle("is-expanded", isTagsExpanded);
+
+    const showToggle = allTags.length > 3 || isTagsExpanded;
+    dom.btnToggleTags.classList.toggle("hidden", !showToggle);
+    dom.btnToggleTags.textContent = isTagsExpanded
+      ? "收起标签 ▴"
+      : `按类展开 (${allTags.length}) ▾`;
+
+    const buildTagChip = (tag, count) => {
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = `tag-filter-chip${activeTagFilter === tag ? " is-active" : ""}`;
@@ -2585,7 +2683,53 @@ function syncInspector(state) {
         activeTagFilter = activeTagFilter === tag ? "" : tag;
         syncInspector(store.state);
       });
-      tagFrag.appendChild(chip);
+      return chip;
+    };
+
+    const tagFrag = document.createDocumentFragment();
+    if (!isTagsExpanded) {
+      // 单行紧凑模式：优先展示当前选中标签 + 高频前 3 个精选标签
+      const compactList = [];
+      if (activeTagFilter) {
+        const activeEntry = allTags.find((t) => t.tag === activeTagFilter);
+        if (activeEntry) compactList.push(activeEntry);
+      }
+      for (const entry of allTags) {
+        if (compactList.some((c) => c.tag === entry.tag)) continue;
+        compactList.push(entry);
+        if (compactList.length >= 4) break;
+      }
+      for (const { tag, count } of compactList) {
+        tagFrag.appendChild(buildTagChip(tag, count));
+      }
+    } else {
+      // 展开模式：按红纠错 / 蓝补充 / 绿鼓励 / 紫启发四色分组展示
+      const byCat = store.getAllNotebookTagsByCategory();
+      for (const cat of CATEGORY_ORDER) {
+        const items = byCat[cat] || [];
+        if (items.length === 0) continue;
+        const catMeta = state.categories[cat];
+        const groupEl = document.createElement("div");
+        groupEl.className = "tag-cat-group";
+
+        const headEl = document.createElement("div");
+        headEl.className = "tag-cat-head";
+        const dot = document.createElement("span");
+        dot.className = "cat-dot";
+        dot.style.background = catMeta?.color || "#3D5A58";
+        headEl.appendChild(dot);
+        headEl.appendChild(document.createTextNode(`${catMeta?.label || cat} (${items.length})`));
+
+        const chipsWrap = document.createElement("div");
+        chipsWrap.className = "tag-cat-chips";
+        for (const { tag, count } of items) {
+          chipsWrap.appendChild(buildTagChip(tag, count));
+        }
+
+        groupEl.appendChild(headEl);
+        groupEl.appendChild(chipsWrap);
+        tagFrag.appendChild(groupEl);
+      }
     }
     dom.tagFilterBar.replaceChildren(tagFrag);
   }
@@ -2912,14 +3056,9 @@ function isTypingElement(el) {
 function exitSpacePanMode() {
   isSpaceDown = false;
   panDragState = null;
+  splitOrigPanState = null;
   dom.stageScroll.classList.remove("is-panning", "is-panning-active");
   renderer.setPanning(false);
-}
-
-function releaseCompareHoldKey() {
-  if (!isHoldingCompareKey) return;
-  isHoldingCompareKey = false;
-  store.setCompareOriginal(compareStateBeforeHold);
 }
 
 // ==================== 事件监听绑定 ====================
@@ -3173,7 +3312,7 @@ function bindEvents() {
         (done, total) => {
           store.setLoading(true, `正在离屏合成整本 PDF（${done}/${total} 页）…`);
         },
-        { showArrows: Boolean(store.state.showArrows) }
+        { showArrows: Boolean(store.state.showArrows), arrowMode: store.state.arrowMode || "auto" }
       );
       showToast(`已导出 墨伴_整本批注.pdf（共 ${pageCount} 页）`, "success", 4200);
     } catch (err) {
@@ -3214,37 +3353,65 @@ function bindEvents() {
   dom.btnReviewCenter.addEventListener("click", () => openReviewCenterWithTab(null));
   dom.usagePill.addEventListener("click", () => openReviewCenterWithTab("growth"));
 
-  // V2.4 全屏专注模式按钮
+  // V1.8.0 真全屏专注模式按钮 & 原生全屏退出联动（Esc 退出原生全屏时自动恢复双侧栏）
   dom.btnFocusMode.addEventListener("click", () => setFocusMode(!isFocusMode));
   dom.btnExitFocus.addEventListener("click", () => setFocusMode(false));
+  document.addEventListener("fullscreenchange", () => {
+    if (!document.fullscreenElement && isFocusMode) {
+      setFocusMode(false, { skipFullscreenApi: true });
+    }
+  });
 
-  // V2.4 卷帘分屏原图对比开关与拉杆拖拽（完全隔离画布左键平移与批注交互）
+  // V1.8.0 左右并排双图分屏：开关、双向滚动同步与左栏左键同步平移
   dom.btnSplitCompare.addEventListener("click", () => {
     setSplitCompareActive(!isSplitCompareActive);
   });
 
-  const startSplitDrag = (evt) => {
-    if (evt.button !== 0) return;
-    evt.stopPropagation();
+  dom.splitOriginalScroll.addEventListener(
+    "scroll",
+    () => {
+      syncSplitScrollFromOriginal();
+    },
+    { passive: true }
+  );
+
+  dom.splitOriginalScroll.addEventListener("pointerdown", (evt) => {
+    if (evt.button !== 0 && evt.button !== 1) return;
+    if (
+      evt.target === dom.splitOriginalScroll &&
+      (evt.offsetX >= dom.splitOriginalScroll.clientWidth ||
+        evt.offsetY >= dom.splitOriginalScroll.clientHeight)
+    ) {
+      return;
+    }
     evt.preventDefault();
-    isDraggingSplitBar = true;
-  };
-  dom.splitCompareBar.addEventListener("pointerdown", startSplitDrag);
-  dom.splitCompareHandle.addEventListener("pointerdown", startSplitDrag);
+    splitOrigPanState = {
+      startX: evt.clientX,
+      startY: evt.clientY,
+      scrollLeft: dom.splitOriginalScroll.scrollLeft,
+      scrollTop: dom.splitOriginalScroll.scrollTop,
+    };
+  });
 
   window.addEventListener("pointermove", (evt) => {
-    if (!isDraggingSplitBar) return;
-    const rect = dom.stageCanvas.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    splitRatio = clamp(((evt.clientX - rect.left) / rect.width) * 100, 0, 100);
-    applySplitCompareUI();
+    if (!splitOrigPanState) return;
+    const dx = evt.clientX - splitOrigPanState.startX;
+    const dy = evt.clientY - splitOrigPanState.startY;
+    dom.splitOriginalScroll.scrollLeft = splitOrigPanState.scrollLeft - dx;
+    dom.splitOriginalScroll.scrollTop = splitOrigPanState.scrollTop - dy;
+    syncSplitScrollFromOriginal();
   });
 
-  window.addEventListener("pointerup", () => {
-    isDraggingSplitBar = false;
-  });
-  window.addEventListener("pointercancel", () => {
-    isDraggingSplitBar = false;
+  const endSplitOrigPan = () => {
+    splitOrigPanState = null;
+  };
+  window.addEventListener("pointerup", endSplitOrigPan);
+  window.addEventListener("pointercancel", endSplitOrigPan);
+
+  // V1.8.0 右侧分类考点标签展开/收起开关
+  dom.btnToggleTags.addEventListener("click", () => {
+    isTagsExpanded = !isTagsExpanded;
+    syncInspector(store.state);
   });
 
   // 批注分析模式切换
@@ -3301,9 +3468,24 @@ function bindEvents() {
     store.setFontPreset(dom.selectFontPreset.value);
   });
 
-  // V2.0.1 引导线显示开关（默认关闭）
+  // V1.8.0 三态引导线循环切换：智能（图外自动显示/图内自动隐藏）→ 全显 → 隐藏
   dom.btnToggleArrows.addEventListener("click", () => {
-    store.toggleShowArrows();
+    const nextMode = store.cycleArrowMode();
+    if (!hasShownOutsideArrowHint) {
+      hasShownOutsideArrowHint = true;
+      showToast(
+        "批注默认排在图外画布，可自由拖入图内，图外自动附柔和引导线",
+        "info",
+        4000
+      );
+      return;
+    }
+    const modeDesc = {
+      auto: "引导线已切回「智能」：图外批注自动附曲线引导线，拖入图内自动隐去",
+      all: "引导线已切为「全显」：全部批注均显示引导线",
+      none: "引导线已切为「隐藏」：隐藏全部引导线",
+    };
+    showToast(modeDesc[nextMode] || "", "info", 2600);
   });
 
   // V2.2 当前页 90° 无损旋转与手动裁边工具切换
@@ -3379,19 +3561,11 @@ function bindEvents() {
     }
   });
 
-  // 四色图层胶囊开关 & 对比原图
+  // 四色图层胶囊开关
   dom.layerToggles.addEventListener("click", (evt) => {
     const pill = evt.target.closest(".layer-pill");
     if (!pill) return;
     store.toggleLayer(pill.dataset.category);
-  });
-
-  dom.btnCompareOriginal.addEventListener("click", () => {
-    if (isSplitCompareActive) {
-      isSplitCompareActive = false;
-      applySplitCompareUI();
-    }
-    store.toggleCompareOriginal();
   });
 
   // 撤销 / 重做按钮
@@ -3451,6 +3625,7 @@ function bindEvents() {
       const { width, height, drawnCount } = await copyMergedPngToClipboard(pageSource, {
         fontPreset: store.state.fontPreset,
         showArrows: Boolean(store.state.showArrows),
+        arrowMode: store.state.arrowMode || "auto",
         compareOriginal: store.state.compareOriginal,
       });
       showToast(
@@ -3599,10 +3774,10 @@ function bindEvents() {
       evt.target.closest(".annotation-anchor-box") ||
       evt.target.closest(".anchor-handle") ||
       evt.target.closest(".box-resize-handle") ||
+      evt.target.closest(".box-corner-handle") ||
+      evt.target.closest(".box-corner-hit") ||
       evt.target.closest(".box-rotate-handle") ||
       evt.target.closest(".cloze-mask-group") ||
-      evt.target.closest(".split-compare-bar") ||
-      evt.target.closest(".split-compare-handle") ||
       evt.target.closest("#floating-ann-bar") ||
       evt.target.closest("#canvas-minimap") ||
       evt.target.closest("button, input, select, textarea")
@@ -3618,10 +3793,11 @@ function bindEvents() {
     }
   });
 
-  // 滚动画布或缩放窗口时实时重算悬浮微工具条与迷你小地图
+  // 滚动画布或缩放窗口时实时重算悬浮微工具条、迷你小地图并同步并排分屏左侧原图
   dom.stageScroll.addEventListener(
     "scroll",
     () => {
+      syncSplitScrollFromAnnotated();
       scheduleStageOverlaySync();
     },
     { passive: true }
@@ -4198,13 +4374,27 @@ function bindEvents() {
     }
   });
 
-  // 全局高频快捷键与手势（V1.7.0 Esc 严格 5 层优先级递进关闭栈，输入框聚焦绝不误拦）
+  // 全局高频快捷键与手势（V1.8.0 Esc 对按钮/下拉焦点先 blur 再 100% 触发 5 层优先级关闭栈）
   window.addEventListener("keydown", (evt) => {
     if (evt.key === "Escape") {
+      const activeEl = document.activeElement;
+      if (activeEl && (activeEl.tagName === "BUTTON" || activeEl.tagName === "SELECT")) {
+        activeEl.blur();
+      }
+
       // 第 1 层：内联原地改字
       if (inlineEditingId) {
         evt.preventDefault();
         closeInlineEditor(false);
+        return;
+      }
+
+      // 若正在普通文本输入框/文本域中打字，Esc 先交由输入框失焦，不越级关弹窗
+      if (
+        activeEl &&
+        (activeEl.tagName === "INPUT" || activeEl.tagName === "TEXTAREA" || activeEl.isContentEditable)
+      ) {
+        activeEl.blur();
         return;
       }
 
@@ -4328,18 +4518,20 @@ function bindEvents() {
       return;
     }
 
+    // V1.8.0 轻按 V 键直接切换纯原图 / 批注（无需死按不放）
     if (
       evt.key.toLowerCase() === "v" &&
       !evt.ctrlKey &&
       !evt.metaKey &&
       !evt.altKey &&
+      !evt.repeat &&
       store.state.image
     ) {
-      if (!evt.repeat && !isHoldingCompareKey) {
-        isHoldingCompareKey = true;
-        compareStateBeforeHold = store.state.compareOriginal;
-        store.setCompareOriginal(true);
+      evt.preventDefault();
+      if (isSplitCompareActive) {
+        setSplitCompareActive(false);
       }
+      store.toggleCompareOriginal();
       return;
     }
 
@@ -4387,8 +4579,8 @@ function bindEvents() {
           (ann) => {
             const nextBox = {
               ...ann.box,
-              x: clamp(ann.box.x + dx, 0.01, Math.max(0.01, 0.99 - ann.box.w)),
-              y: clamp(ann.box.y + dy, 0.01, Math.max(0.01, 0.99 - ann.box.h)),
+              x: clamp(ann.box.x + dx, -0.55, 1.62),
+              y: clamp(ann.box.y + dy, -0.1, 1.08),
             };
             const nextStrokes = rebuildArrowStrokes(ann.strokes, nextBox, ann.anchor, ann.id);
             return { box: nextBox, strokes: nextStrokes };
@@ -4399,8 +4591,8 @@ function bindEvents() {
         const selected = selectedList[0];
         const nextBox = {
           ...selected.box,
-          x: clamp(selected.box.x + dx, 0.01, Math.max(0.01, 0.99 - selected.box.w)),
-          y: clamp(selected.box.y + dy, 0.01, Math.max(0.01, 0.99 - selected.box.h)),
+          x: clamp(selected.box.x + dx, -0.55, 1.62),
+          y: clamp(selected.box.y + dy, -0.1, 1.08),
         };
         const nextStrokes = rebuildArrowStrokes(
           selected.strokes,
@@ -4443,14 +4635,10 @@ function bindEvents() {
     if (evt.code === "Space" && isSpaceDown) {
       exitSpacePanMode();
     }
-    if (evt.key.toLowerCase() === "v" && isHoldingCompareKey) {
-      releaseCompareHoldKey();
-    }
   });
 
   window.addEventListener("blur", () => {
     exitSpacePanMode();
-    releaseCompareHoldKey();
   });
 }
 

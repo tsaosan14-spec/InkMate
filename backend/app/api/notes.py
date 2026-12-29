@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import inspect
 from pathlib import Path
 import re
 import time
@@ -53,7 +54,7 @@ _VALID_REQUEST_MODES = {"auto", "gemini", "gemini_deep", "openai", "mock"}
 _MAX_CUSTOM_HINT_LEN = 120
 _MAX_QUESTION_LEN = 300
 _MAX_HISTORY_TURNS = 12
-_API_VERSION = "1.7.0"
+_API_VERSION = "1.8.0"
 
 
 def _extract_usage_dict(annotator: Any) -> dict[str, int | bool]:
@@ -520,10 +521,13 @@ def relayout_notes(payload: RelayoutRequest) -> dict[str, Any]:
         ink_grid = [[0.0] * _FALLBACK_GRID_COLS for _ in range(_FALLBACK_GRID_ROWS)]
 
     domain_items = [item.to_domain() for item in payload.annotations]
-    if paper_bounds is not None:
-        laid_out = layout_annotations(domain_items, ink_grid, paper_bounds=paper_bounds)
-    else:
-        laid_out = layout_annotations(domain_items, ink_grid)
+    layout_params = inspect.signature(layout_annotations).parameters
+    layout_kwargs: dict[str, Any] = {}
+    if paper_bounds is not None and "paper_bounds" in layout_params:
+        layout_kwargs["paper_bounds"] = paper_bounds
+    if "prefer_margin_outside" in layout_params:
+        layout_kwargs["prefer_margin_outside"] = payload.prefer_margin_outside
+    laid_out = layout_annotations(domain_items, ink_grid, **layout_kwargs)
 
     # 位置变化后逐条重新生成手绘标记与引导箭头笔迹
     for item in laid_out:

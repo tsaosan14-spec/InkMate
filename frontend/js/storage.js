@@ -242,6 +242,7 @@ export async function saveNotebookById(notebookId = DEFAULT_NOTEBOOK_ID, snapsho
       activePageIndex: Number(snapshot?.activePageIndex ?? 0),
       fontPreset: String(snapshot?.fontPreset || "kaiti"),
       showArrows: Boolean(snapshot?.showArrows),
+      arrowMode: String(snapshot?.arrowMode || (snapshot?.showArrows ? "all" : "auto")),
       usageStats: snapshot?.usageStats || null,
       pages,
     };
@@ -428,6 +429,7 @@ export function exportProjectFile(snapshot) {
     activePageIndex: Number(snapshot.activePageIndex ?? 0),
     fontPreset: String(snapshot.fontPreset || "kaiti"),
     showArrows: Boolean(snapshot.showArrows),
+    arrowMode: String(snapshot.arrowMode || (snapshot.showArrows ? "all" : "auto")),
     usageStats: snapshot.usageStats || null,
     pages: snapshot.pages,
   };
@@ -531,6 +533,11 @@ export async function parseProjectFile(file) {
     activePageIndex: activeIdx,
     fontPreset: String(parsed.fontPreset || "kaiti"),
     showArrows: Boolean(parsed.showArrows),
+    arrowMode: ["auto", "all", "none"].includes(parsed.arrowMode)
+      ? parsed.arrowMode
+      : parsed.showArrows
+        ? "all"
+        : "auto",
     usageStats: parsed.usageStats && typeof parsed.usageStats === "object" ? parsed.usageStats : null,
     pages: validPages,
   };

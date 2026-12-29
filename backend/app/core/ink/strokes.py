@@ -17,9 +17,14 @@ import random
 
 from app.core.models import AnnotationItem, Rect, Stroke
 
-# 画布点坐标安全裁剪范围，防止线条贴边被裁切
+# 原图内标记坐标安全裁剪范围（紧贴原图字迹）
 COORD_MIN = 0.005
 COORD_MAX = 0.995
+# 图外画布引导线允许的扩展坐标范围（V1.8.0 支持平滑延伸到图外批注栏）
+CANVAS_X_MIN = -0.65
+CANVAS_X_MAX = 1.75
+CANVAS_Y_MIN = -0.15
+CANVAS_Y_MAX = 1.15
 # 当 box 与 anchor 边界距离超过该阈值时，自动补画弯曲手绘引导箭头
 ARROW_MIN_DISTANCE = 0.020
 
@@ -59,7 +64,7 @@ def build_strokes_for_annotation(ann: AnnotationItem) -> list[Stroke]:
 
 
 def build_arrow_stroke(box: Rect, anchor: Rect, seed: str) -> Stroke:
-    """生成从 box 最近边出发、经二次贝塞尔自然紧凑弯曲指向 anchor 边缘的手绘引导线。"""
+    """生成从 box 最近边出发、经二次贝塞尔自然弯曲指向 anchor 边缘的手绘引导线（支持图外画布延伸）。"""
     rng = _make_rng(seed)
     start, end = _choose_connection_points(box, anchor, rng)
 
@@ -70,25 +75,31 @@ def build_arrow_stroke(box: Rect, anchor: Rect, seed: str) -> Stroke:
     if dist < 1e-4:
         return Stroke(
             kind="arrow",
-            points=[[_clamp(sx), _clamp(sy)], [_clamp(ex + 0.005), _clamp(ey)]],
+            points=[[_clamp_x(sx), _clamp_y(sy)], [_clamp_x(ex + 0.005), _clamp_y(ey)]],
             width=2.4,
             opacity=0.92,
             taper=True,
         )
 
-    # 垂直法向量，构造克制自然的二次贝塞尔手腕弧度，避免夸张大弯钩
+    # 垂直法向量，构造克制优雅的二次贝塞尔弧度（图外长连线弧度更轻柔，避免甩大弯）
     nx, ny = -vy / dist, vx / dist
-    curve_sign = -1.0 if rng.random() < 0.5 else 1.0
-    bend = max(0.008, min(0.036, dist * rng.uniform(0.10, 0.18))) * curve_sign
+    is_outside_box = box.x >= 0.98 or box.x2 <= 0.02 or box.y2 <= 0.02 or box.y >= 0.98
+    if is_outside_box:
+        # 图外引导线柔和朝上/下微弯，保持流畅清爽
+        curve_sign = -1.0 if (ey >= sy) else 1.0
+        bend = max(0.010, min(0.036, dist * rng.uniform(0.07, 0.12))) * curve_sign
+    else:
+        curve_sign = -1.0 if rng.random() < 0.5 else 1.0
+        bend = max(0.008, min(0.036, dist * rng.uniform(0.10, 0.18))) * curve_sign
     mid_t = rng.uniform(0.45, 0.55)
     ctrl_x = sx + vx * mid_t + nx * bend
     ctrl_y = sy + vy * mid_t + ny * bend
 
-    # 加密采样点密度（20~32 段），使可变宽笔锋轮廓顺滑无折痕
-    steps = max(20, min(32, int(round(dist * 96))))
+    # 加密采样点密度（20~36 段），使图内外可变宽笔锋轮廓顺滑无折痕
+    steps = max(20, min(36, int(round(dist * 96))))
     phase = rng.uniform(0.0, math.tau)
-    freq = rng.uniform(1.4, 2.4)
-    jitter_amp = min(0.0016, max(0.0006, dist * 0.006))
+    freq = rng.uniform(1.4, 2.3)
+    jitter_amp = min(0.0015, max(0.0005, dist * 0.0045))
 
     points: list[list[float]] = []
     for i in range(steps + 1):
@@ -100,8 +111,8 @@ def build_arrow_stroke(box: Rect, anchor: Rect, seed: str) -> Stroke:
         envelope = math.sin(math.pi * t)
         wobble = math.sin(phase + t * math.tau * freq) * jitter_amp * envelope
         micro = rng.uniform(-0.00025, 0.00025) * envelope
-        px = _clamp(bx + nx * (wobble + micro))
-        py = _clamp(by + ny * (wobble + micro))
+        px = _clamp_x(bx + nx * (wobble + micro))
+        py = _clamp_y(by + ny * (wobble + micro))
         points.append([px, py])
 
     return Stroke(kind="arrow", points=points, width=2.4, opacity=0.92, taper=True)
@@ -115,8 +126,18 @@ def _make_rng(seed: str) -> random.Random:
 
 
 def _clamp(val: float) -> float:
-    """将单轴归一化坐标限制在安全绘制区间内。"""
+    """将原图内标记的单轴归一化坐标限制在 [0.005, 0.995]。"""
     return round(max(COORD_MIN, min(COORD_MAX, val)), 4)
+
+
+def _clamp_x(val: float) -> float:
+    """将支持图外画布延伸的引导线 X 坐标限制在 [-0.65, 1.75]。"""
+    return round(max(CANVAS_X_MIN, min(CANVAS_X_MAX, val)), 4)
+
+
+def _clamp_y(val: float) -> float:
+    """将支持图外画布延伸的引导线 Y 坐标限制在 [-0.15, 1.15]。"""
+    return round(max(CANVAS_Y_MIN, min(CANVAS_Y_MAX, val)), 4)
 
 
 def _rect_edge_distance(a: Rect, b: Rect) -> float:
@@ -139,7 +160,24 @@ def _choose_connection_points(
 
     jitter_ratio = rng.uniform(-0.06, 0.06)
     anchor_pad = 0.006
-    box_pad = 0.003
+    # 图外批注留略微呼吸缝，让引导线从文字左缘自然起笔不贴死首字
+    box_pad = 0.008 if (box.x >= 0.98 or box.x2 <= 0.02) else 0.003
+
+    if box.x >= 0.98:
+        # 明确位于右侧图外画布：固定从图外文字左缘平滑指向原图锚点右缘
+        sx = box.x - box_pad
+        ex = anchor.x2 + anchor_pad
+        sy = _clamp_between(
+            box.cy + (anchor.cy - box.cy) * 0.25,
+            box.y + box.h * 0.22,
+            box.y2 - box.h * 0.22,
+        )
+        ey = _clamp_between(
+            anchor.cy + (box.cy - anchor.cy) * 0.15,
+            anchor.y + anchor.h * 0.20,
+            anchor.y2 - anchor.h * 0.20,
+        )
+        return ((_clamp_x(sx), _clamp_y(sy)), (_clamp_x(ex), _clamp_y(ey)))
 
     if h_gap >= v_gap and (h_gap > 0.0 or abs(dx) >= abs(dy)):
         if dx < 0:
@@ -178,7 +216,7 @@ def _choose_connection_points(
             anchor.x2 - anchor.w * 0.22,
         )
 
-    return ((_clamp(sx), _clamp(sy)), (_clamp(ex), _clamp(ey)))
+    return ((_clamp_x(sx), _clamp_y(sy)), (_clamp_x(ex), _clamp_y(ey)))
 
 
 def _clamp_between(value: float, low: float, high: float) -> float:
@@ -223,8 +261,8 @@ def _build_arrow_head_strokes(arrow_main: Stroke, seed: str) -> list[Stroke]:
         for i in range(wing_steps + 1):
             t = i / float(wing_steps)
             arc = math.sin(math.pi * t)
-            wx = _clamp(tip_x + (end_x - tip_x) * t + perp_x * arc)
-            wy = _clamp(tip_y + (end_y - tip_y) * t + perp_y * arc)
+            wx = _clamp_x(tip_x + (end_x - tip_x) * t + perp_x * arc)
+            wy = _clamp_y(tip_y + (end_y - tip_y) * t + perp_y * arc)
             wing_pts.append([wx, wy])
         wings.append(Stroke(kind="arrow", points=wing_pts, width=2.4, opacity=0.92, taper=True))
 

@@ -21,6 +21,7 @@ from app.core.models import AnnotationItem, ImageAnalysis, Rect
 from app.services.annotator.base import (
     MAX_FOLLOWUP_HISTORY,
     BaseAnnotator,
+    avoid_existing_outside_boxes,
     build_draft_annotations_from_raw,
     build_followup_prompt,
     build_ink_grid_with_occupied,
@@ -153,7 +154,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
         if not image_bytes:
             raise ValueError("OpenAI 兼容视觉批注需要提供原始笔记图片数据（image_bytes）。")
 
-        image_b64 = prepare_full_image_base64(image_bytes, max_side=1024, quality=82)
+        image_b64 = prepare_full_image_base64(image_bytes, max_side=896, quality=78)
         prompt = build_vision_prompt(
             analysis.paper_bounds,
             subject=subject,
@@ -217,7 +218,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
             raise ValueError("OpenAI 兼容局部精批需要提供原始笔记图片数据（image_bytes）。")
 
         norm_crop = normalize_crop_box(crop_box)
-        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=1024, quality=84)
+        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=896, quality=80)
         prompt = build_region_vision_prompt(
             subject=subject,
             style=style,
@@ -261,6 +262,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
             occupied_grid,
             paper_bounds=analysis.paper_bounds,
         )
+        laid_out = avoid_existing_outside_boxes(laid_out, existing_annotations)
         return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]
 
     def followup(

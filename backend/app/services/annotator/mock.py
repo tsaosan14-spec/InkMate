@@ -19,13 +19,17 @@ from app.core.layout.placement import layout_annotations
 from app.core.models import AnnotationItem, ImageAnalysis, Rect
 from app.services.annotator.base import (
     BaseAnnotator,
+    avoid_existing_outside_boxes,
     build_ink_grid_with_occupied,
+    derive_compact_cloze_box,
     get_style_preset,
     get_subject_preset,
     make_empty_usage,
     normalize_crop_box,
+    sanitize_cloze_hint,
     sanitize_custom_hint,
     sanitize_page_summary,
+    sanitize_quote,
     sanitize_tags,
 )
 
@@ -47,7 +51,7 @@ SUBJECT_PAGE_SUMMARIES: dict[str, str] = {
     "humanities": "核心术语辨析与三层答题框架",
 }
 
-# 分学科四色语义批注语料库（每学科均覆盖 4 种颜色、5 种手绘标记与简短考点标签，默认字号 22）
+# 分学科四色语义批注语料库（V1.8.0 补齐原文 quote 与词级挖空 cloze_hint）
 SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
     "general": [
         {
@@ -56,6 +60,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "这里前提条件写得偏略，代入结论前再核对一下边界条件",
             "font_size": 22,
             "tags": ["边界条件", "前提核对"],
+            "quote": "前提条件",
+            "cloze_hint": "易漏前提",
         },
         {
             "category": "supplement",
@@ -63,6 +69,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "补充：这一核心概念可结合反例记忆，避免和相近定义混用",
             "font_size": 22,
             "tags": ["核心概念", "反例辨析"],
+            "quote": "核心概念",
+            "cloze_hint": "核心定义",
         },
         {
             "category": "encouragement",
@@ -70,6 +78,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "这段层次拆解非常清晰，重点词标注得很醒目，继续保持！",
             "font_size": 22,
             "tags": ["结构清晰"],
+            "quote": "层次拆解",
+            "cloze_hint": "逻辑主线",
         },
         {
             "category": "inspiration",
@@ -77,6 +87,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "想想看：如果把这里的前提放宽一档，原结论还成立吗？",
             "font_size": 22,
             "tags": ["举一反三", "条件放宽"],
+            "quote": "原结论",
+            "cloze_hint": "思考要点",
         },
         {
             "category": "supplement",
@@ -84,6 +96,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "这段主干结论常出综合变式，建议和上一节例题放一起复盘",
             "font_size": 21,
             "tags": ["综合变式", "复盘重点"],
+            "quote": "主干结论",
+            "cloze_hint": "常考变式",
         },
     ],
     "english": [
@@ -93,6 +107,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "主谓一致与时态需核对，这里改为过去分词或加三单 s 更地道",
             "font_size": 22,
             "tags": ["主谓一致", "时态"],
+            "quote": "what was similar",
+            "cloze_hint": "易错时态",
         },
         {
             "category": "supplement",
@@ -100,6 +116,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "高级替换：very important 可换为 crucial / pivotal 提亮作文",
             "font_size": 22,
             "tags": ["同义替换", "高频词"],
+            "quote": "very important",
+            "cloze_hint": "可替换词",
         },
         {
             "category": "encouragement",
@@ -107,6 +125,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "这段英语固定搭配与例句对照整理得很工整，阅读复习效率高！",
             "font_size": 22,
             "tags": ["固定搭配"],
+            "quote": "be consistent with",
+            "cloze_hint": "固定搭配",
         },
         {
             "category": "inspiration",
@@ -114,6 +134,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "试着把这句改写成倒装或强调句，迁移到四六级/考研作文开头？",
             "font_size": 22,
             "tags": ["高级句式", "议论文"],
+            "quote": "on the flip side",
+            "cloze_hint": "亮点句式",
         },
         {
             "category": "supplement",
@@ -121,6 +143,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "阅读定位技巧：圈出转折词 however 后的主句，常藏选项同义替换",
             "font_size": 21,
             "tags": ["阅读定位", "同义替换"],
+            "quote": "however",
+            "cloze_hint": "转折信号",
         },
     ],
     "math": [
@@ -130,6 +154,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "这里移项漏了负号，代入积分上下限和定义域前务必复核符号",
             "font_size": 22,
             "tags": ["符号易错", "定义域"],
+            "quote": "-f(x)",
+            "cloze_hint": "易错符号",
         },
         {
             "category": "supplement",
@@ -137,6 +163,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "定理前提：须满足闭区间连续、开区间可导，画草图更好记",
             "font_size": 22,
             "tags": ["中值定理", "定理前提"],
+            "quote": "闭区间连续",
+            "cloze_hint": "定理前提",
         },
         {
             "category": "encouragement",
@@ -144,6 +172,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "这一步等价代换与变量拆解非常稳，推导节奏很清晰！",
             "font_size": 22,
             "tags": ["等价代换"],
+            "quote": "等价代换",
+            "cloze_hint": "核心步骤",
         },
         {
             "category": "inspiration",
@@ -151,6 +181,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "想想看：若矩阵不可逆或极限改为双侧趋近，这里的解法怎么变？",
             "font_size": 22,
             "tags": ["极限变式", "线性代数"],
+            "quote": "双侧趋近",
+            "cloze_hint": "关键变式",
         },
         {
             "category": "supplement",
@@ -158,6 +190,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "此处二级结论在证明大题高频出现，建议补写中间跳步防扣步骤分",
             "font_size": 21,
             "tags": ["二级结论", "证明题"],
+            "quote": "二级结论",
+            "cloze_hint": "核心公式",
         },
     ],
     "cs": [
@@ -167,6 +201,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "循环边界易越界，空数组和单元素边界用例要单独判空防护",
             "font_size": 22,
             "tags": ["边界用例", "越界防护"],
+            "quote": "i <= n",
+            "cloze_hint": "越界边界",
         },
         {
             "category": "supplement",
@@ -174,6 +210,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "复杂度对比：哈希表均摊 O(1) 查找，但最坏冲突退化为 O(n)",
             "font_size": 22,
             "tags": ["时间复杂度", "哈希表"],
+            "quote": "O(1) / O(n)",
+            "cloze_hint": "复杂度",
         },
         {
             "category": "encouragement",
@@ -181,6 +219,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "数据结构状态转移图画得很直观，指针指向一目了然！",
             "font_size": 22,
             "tags": ["指针图解"],
+            "quote": "next pointer",
+            "cloze_hint": "状态转移",
         },
         {
             "category": "inspiration",
@@ -188,6 +228,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "如果数据规模扩大到千万级、内存受限，能否改成流式或原地算法？",
             "font_size": 22,
             "tags": ["空间优化", "原地算法"],
+            "quote": "in-place",
+            "cloze_hint": "优化思路",
         },
         {
             "category": "supplement",
@@ -195,6 +237,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "工程实战建议：并发读写此结构时需考虑锁粒度或读写分离瓶颈",
             "font_size": 21,
             "tags": ["并发控制", "工程实践"],
+            "quote": "锁粒度",
+            "cloze_hint": "并发考点",
         },
     ],
     "humanities": [
@@ -204,6 +248,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "专有名词表述要精准，注意区分相近核心概念切忌张冠李戴",
             "font_size": 22,
             "tags": ["术语规范", "概念辨析"],
+            "quote": "核心术语",
+            "cloze_hint": "易混术语",
         },
         {
             "category": "supplement",
@@ -211,6 +257,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "记忆口诀：按“背景—本质—意义”三层框架背诵，大题不漏点",
             "font_size": 22,
             "tags": ["答题框架", "记忆口诀"],
+            "quote": "三层框架",
+            "cloze_hint": "答题框架",
         },
         {
             "category": "encouragement",
@@ -218,6 +266,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "这一段知识框架提炼得很系统，时间轴与关键词抓得很准！",
             "font_size": 22,
             "tags": ["脉络清晰"],
+            "quote": "时间轴",
+            "cloze_hint": "脉络要点",
         },
         {
             "category": "inspiration",
@@ -225,6 +275,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "试着联系近期社会热点材料，想想这条原理可以怎么切入分析题？",
             "font_size": 22,
             "tags": ["材料分析", "热点结合"],
+            "quote": "基本原理",
+            "cloze_hint": "原理迁移",
         },
         {
             "category": "supplement",
@@ -232,6 +284,8 @@ SUBJECT_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "常考辨析模块：建议把这一组易混命题做成左右对比表强化记忆",
             "font_size": 21,
             "tags": ["易混辨析", "对比记忆"],
+            "quote": "易混命题",
+            "cloze_hint": "辨析关键词",
         },
     ],
 }
@@ -245,6 +299,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批纠错：选区内这一步因果衔接偏跳，建议补全前提再下结论",
             "font_size": 22,
             "tags": ["逻辑跳步"],
+            "quote": "因果衔接",
+            "cloze_hint": "易跳前提",
         },
         {
             "category": "supplement",
@@ -252,6 +308,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批补充：此处关键词是整段题眼，建议用双色标出方便考前速览",
             "font_size": 22,
             "tags": ["题眼关键词"],
+            "quote": "整段题眼",
+            "cloze_hint": "题眼词",
         },
     ],
     "english": [
@@ -261,6 +319,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批语法：选区短语存在介词搭配偏差，建议核对动词及物性与时态",
             "font_size": 22,
             "tags": ["介词搭配", "时态"],
+            "quote": "介词搭配",
+            "cloze_hint": "易错介词",
         },
         {
             "category": "inspiration",
@@ -268,6 +328,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批提亮：试着用分词状语或倒装句重写这句，作文句式立马升级",
             "font_size": 22,
             "tags": ["句式升级"],
+            "quote": "分词状语",
+            "cloze_hint": "升级句式",
         },
     ],
     "math": [
@@ -277,6 +339,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批验算：选区化简处需检验分母非零与开闭区间端点收敛性",
             "font_size": 22,
             "tags": ["端点收敛"],
+            "quote": "端点收敛性",
+            "cloze_hint": "端点条件",
         },
         {
             "category": "supplement",
@@ -284,6 +348,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批补步：此处可引入辅助函数构造中值定理，阅卷步骤分更稳",
             "font_size": 22,
             "tags": ["辅助函数"],
+            "quote": "辅助函数",
+            "cloze_hint": "构造技巧",
         },
     ],
     "cs": [
@@ -293,6 +359,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批排坑：选区索引更新顺序容易造成漏判或死循环，建议画状态表",
             "font_size": 22,
             "tags": ["循环不变量"],
+            "quote": "索引更新",
+            "cloze_hint": "循环边界",
         },
         {
             "category": "inspiration",
@@ -300,6 +368,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批优化：想想看能否用双指针或单调栈把这里从 O(n^2) 降到 O(n)？",
             "font_size": 22,
             "tags": ["算法优化"],
+            "quote": "双指针",
+            "cloze_hint": "降维算法",
         },
     ],
     "humanities": [
@@ -309,6 +379,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批辨析：选区概念表述略偏口语，背诵时务必换成教材标准术语",
             "font_size": 22,
             "tags": ["标准术语"],
+            "quote": "标准术语",
+            "cloze_hint": "规范表述",
         },
         {
             "category": "supplement",
@@ -316,6 +388,8 @@ REGION_MOCK_TEMPLATES: dict[str, list[dict[str, object]]] = {
             "text": "精批模板：此处最易考材料分析题，记住“原理+方法论+结合材料”三段式",
             "font_size": 22,
             "tags": ["答题模板"],
+            "quote": "三段式",
+            "cloze_hint": "采分模板",
         },
     ],
 }
@@ -423,6 +497,9 @@ class MockAnnotator(BaseAnnotator):
                     source="mock",
                     tags=sanitize_tags(tpl.get("tags")),
                     mastery="new",
+                    quote=sanitize_quote(tpl.get("quote")),
+                    cloze_box=derive_compact_cloze_box(anchor),
+                    cloze_hint=sanitize_cloze_hint(tpl.get("cloze_hint"), category=category),
                 )
             )
 
@@ -431,7 +508,14 @@ class MockAnnotator(BaseAnnotator):
             analysis.ink_grid,
             paper_bounds=analysis.paper_bounds,
         )
-        return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]
+        return [
+            replace(
+                item,
+                cloze_box=derive_compact_cloze_box(item.anchor),
+                strokes=build_strokes_for_annotation(item),
+            )
+            for item in laid_out
+        ]
 
     def generate_region(
         self,
@@ -517,6 +601,9 @@ class MockAnnotator(BaseAnnotator):
                     source="mock",
                     tags=sanitize_tags(tpl.get("tags")),
                     mastery="new",
+                    quote=sanitize_quote(tpl.get("quote")),
+                    cloze_box=derive_compact_cloze_box(anchor),
+                    cloze_hint=sanitize_cloze_hint(tpl.get("cloze_hint"), category=category),
                 )
             )
 
@@ -526,7 +613,15 @@ class MockAnnotator(BaseAnnotator):
             occupied_grid,
             paper_bounds=analysis.paper_bounds,
         )
-        return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]
+        laid_out = avoid_existing_outside_boxes(laid_out, existing_annotations)
+        return [
+            replace(
+                item,
+                cloze_box=derive_compact_cloze_box(item.anchor),
+                strokes=build_strokes_for_annotation(item),
+            )
+            for item in laid_out
+        ]
 
     def followup(
         self,

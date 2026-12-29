@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+VALID_MASTERY_VALUES = ("new", "fuzzy", "mastered")
+
 
 @dataclass
 class Rect:
-    """归一化矩形区域（所有值位于 [0.0, 1.0] 之间）。"""
+    """归一化矩形区域（原图内位于 [0.0, 1.0]，图外画布支持扩展范围）。"""
 
     x: float
     y: float
@@ -32,11 +34,27 @@ class Rect:
         return self.y + self.h / 2.0
 
     def clamped(self, margin: float = 0.01) -> "Rect":
-        """将矩形限制在画布安全边界内。"""
+        """将矩形限制在原图 [0, 1] 安全边界内。"""
         w = max(0.02, min(self.w, 1.0 - 2 * margin))
         h = max(0.02, min(self.h, 1.0 - 2 * margin))
         x = max(margin, min(self.x, 1.0 - margin - w))
         y = max(margin, min(self.y, 1.0 - margin - h))
+        return Rect(round(x, 4), round(y, 4), round(w, 4), round(h, 4))
+
+    def clamped_canvas(
+        self,
+        min_x: float = -0.58,
+        max_x: float = 1.68,
+        min_y: float = -0.12,
+        max_y: float = 1.12,
+    ) -> "Rect":
+        """将矩形限制在支持图外批注栏的扩展画布边界内（V1.8.0 新增）。"""
+        max_w = max(0.02, max_x - min_x)
+        max_h = max(0.02, max_y - min_y)
+        w = max(0.02, min(self.w, max_w))
+        h = max(0.02, min(self.h, max_h))
+        x = max(min_x, min(self.x, max_x - w))
+        y = max(min_y, min(self.y, max_y - h))
         return Rect(round(x, 4), round(y, 4), round(w, 4), round(h, 4))
 
     def to_dict(self) -> dict[str, float]:
@@ -59,7 +77,7 @@ class Rect:
 
 @dataclass
 class Stroke:
-    """单条手绘矢量笔迹（V1.5 起支持钢笔可变宽笔锋 taper 开关）。"""
+    """单条手绘矢量笔迹（支持钢笔可变宽笔锋 taper 与图外画布延伸坐标）。"""
 
     kind: str  # circle / underline / wavy / check / bracket / arrow
     points: list[list[float]]  # 归一化点列 [[x, y], ...]
@@ -85,9 +103,6 @@ class Stroke:
             opacity=float(data.get("opacity", 0.92)),
             taper=bool(data.get("taper", True)),
         )
-
-
-VALID_MASTERY_VALUES = ("new", "fuzzy", "mastered")
 
 
 def _clean_tags_for_model(raw_tags: Any) -> list[str]:
@@ -119,7 +134,7 @@ def _clean_mastery_for_model(raw_mastery: Any) -> str:
 
 @dataclass
 class AnnotationItem:
-    """单条四色批注完整数据结构（V3.0 新增考点标签 tags 与掌握度 mastery）。"""
+    """单条四色批注完整数据结构（V1.8.0 支持原文 quote 与词级精准挖空 cloze_box/cloze_hint）。"""
 
     id: str
     category: str  # correction / supplement / encouragement / inspiration
@@ -135,6 +150,9 @@ class AnnotationItem:
     source: str = "mock"
     tags: list[str] = field(default_factory=list)
     mastery: str = "new"  # new / fuzzy / mastered
+    quote: str = ""
+    cloze_box: Rect | None = None
+    cloze_hint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,10 +170,15 @@ class AnnotationItem:
             "source": self.source,
             "tags": list(self.tags),
             "mastery": _clean_mastery_for_model(self.mastery),
+            "quote": str(self.quote or ""),
+            "cloze_box": self.cloze_box.to_dict() if self.cloze_box else None,
+            "cloze_hint": str(self.cloze_hint or ""),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AnnotationItem":
+        raw_cloze = data.get("cloze_box")
+        cloze_rect = Rect.from_dict(raw_cloze) if isinstance(raw_cloze, dict) else None
         return cls(
             id=str(data["id"]),
             category=str(data["category"]),
@@ -171,6 +194,9 @@ class AnnotationItem:
             source=str(data.get("source", "mock")),
             tags=_clean_tags_for_model(data.get("tags")),
             mastery=_clean_mastery_for_model(data.get("mastery")),
+            quote=str(data.get("quote", "") or "").strip(),
+            cloze_box=cloze_rect,
+            cloze_hint=str(data.get("cloze_hint", "") or "").strip(),
         )
 
 

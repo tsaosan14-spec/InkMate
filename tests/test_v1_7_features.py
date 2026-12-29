@@ -169,7 +169,7 @@ class TestV17Features(unittest.TestCase):
         css_text = (FRONTEND_DIR / "css" / "style.css").read_text(encoding="utf-8")
         mobile_text = (FRONTEND_DIR / "mobile.html").read_text(encoding="utf-8")
 
-        self.assertIn("V1.7.0", html_text)
+        self.assertIn("InkMate V1.", html_text)
         html_ids = set(re.findall(r'\bid="([^"]+)"', html_text))
         for dom_id in ("btn-page-font-dec", "btn-page-font-inc"):
             self.assertIn(dom_id, html_ids)
@@ -192,8 +192,8 @@ class TestV17Features(unittest.TestCase):
         self.assertIn("batchUpdateAnnotations", app_text[fn_start : fn_start + 1500])
 
         # Esc 5 层递进关闭栈：每层 return，顺序为 内联改字 → 菜单 → 弹窗 → 工具/选中 → 模式
-        esc_start = app_text.index('if (evt.key === "Escape") {\n      // 第 1 层')
-        esc_block = app_text[esc_start : esc_start + 4200]
+        esc_start = app_text.rindex('if (evt.key === "Escape") {')
+        esc_block = app_text[esc_start : esc_start + 4800]
         order = [
             esc_block.index("inlineEditingId"),
             esc_block.index("hasOpenMenu"),

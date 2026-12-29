@@ -332,7 +332,10 @@ class TestContracts(unittest.TestCase):
         self.assertEqual(schema_fields.get("AnnotationSchema"), model_fields.get("AnnotationItem"))
         self.assertIn("paper_bounds", model_fields.get("ImageAnalysis", set()))
 
-        self.assertEqual(schema_fields.get("RelayoutRequest"), {"image_id", "annotations"})
+        self.assertEqual(
+            schema_fields.get("RelayoutRequest"),
+            {"image_id", "annotations", "prefer_margin_outside"},
+        )
         self.assertEqual(
             schema_fields.get("InkPreviewRequest"),
             {"annotation_id", "category", "mark_type", "anchor", "box"},
@@ -358,6 +361,9 @@ class TestContracts(unittest.TestCase):
             "source",
             "tags",
             "mastery",
+            "quote",
+            "cloze_box",
+            "cloze_hint",
         }
         self.assertEqual(schema_fields["AnnotationSchema"], expected_ann_keys)
         for key in expected_ann_keys:
@@ -437,8 +443,10 @@ class TestContracts(unittest.TestCase):
             "btn-focus-mode",
             "btn-exit-focus",
             "btn-split-compare",
-            "split-compare-bar",
-            "split-compare-handle",
+            "split-original-pane",
+            "split-original-scroll",
+            "split-original-canvas",
+            "split-original-img",
             "btn-speak-annotation",
             "btn-speak-card",
             "btn-export-markdown",
@@ -449,7 +457,9 @@ class TestContracts(unittest.TestCase):
             "btn-backup-save",
             "btn-backup-open",
             "backup-modal",
+            "tag-filter-wrap",
             "tag-filter-bar",
+            "btn-toggle-tags",
             "prop-tags",
             "btn-cloze-mode",
             "cloze-banner",
@@ -563,7 +573,7 @@ class TestContracts(unittest.TestCase):
         self.assertIn("rotateCurrentPage90", app_text)
         self.assertIn("cropCurrentPageByRect", app_text)
         self.assertIn("setFocusMode", app_text)
-        self.assertIn("clipPath", app_text)
+        self.assertIn("is-split-side-by-side", app_text)
         self.assertIn("FONT_PRESETS", state_text)
         self.assertIn("getFontFamilyByPreset", state_text)
         self.assertIn("freehandStrokes", state_text)
@@ -591,8 +601,8 @@ class TestContracts(unittest.TestCase):
         self.assertIn("clipboardData.files", app_text)
         self.assertIn("toggleShortcutsModal", app_text)
         self.assertIn("inkPulseRing", css_text)
-        # V1.5.0 + V1.6.0 专业画板与手绘多本契约与防回归断言
-        self.assertIn("V1.6.0", html_text)
+        # V1.5.0 ~ V1.8.0 专业画板与实测重构契约与防回归断言
+        self.assertIn("V1.8.0", html_text)
         self.assertRegex(html_text, r'id="prop-rotation"[^>]*min="-8"[^>]*max="8"')
         # V1.6.0 多本持久化与旧键无损迁移
         self.assertIn("notebooks_index", storage_text)

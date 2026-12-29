@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>墨伴 InkMate V1.7.0 — 四色手写批注与复习工作台</title>
+  <title>墨伴 InkMate V1.8.0 — 四色手写批注与复习工作台</title>
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
@@ -77,12 +77,9 @@
         </div>
       </div>
 
-      <!-- 右侧视图、复习与下拉收纳菜单 -->
+      <!-- 右侧视图、复习与下拉收纳菜单（V1.8.0 省去对比按钮，轻按 V 键直接切换纯原图/批注） -->
       <div class="topbar-right">
-        <button id="btn-compare-original" class="btn btn-subtle" type="button" title="一键隐藏全部批注以对比原图（可按住 V 键临时对比）">
-          <span>对比</span>
-        </button>
-        <button id="btn-split-compare" class="btn btn-subtle" type="button" disabled title="开启左右卷帘分屏对比（左侧纯原图 / 右侧四色批注）">
+        <button id="btn-split-compare" class="btn btn-subtle" type="button" disabled title="开启左右并排双图对比（左纯原图 / 右批注版，同步缩放与滚动）">
           <span>分屏</span>
         </button>
         <button id="btn-cloze-mode" class="btn btn-subtle" type="button" disabled title="挖空遮罩自测模式：遮住考点字迹并隐藏答案，点遮罩揭晓">
@@ -243,7 +240,7 @@
       </div>
 
       <button id="btn-rotate-page" class="btn btn-subtle subbar-btn" type="button" disabled title="将当前页原图顺时针无损旋转 90° 并重新分析">
-        <span>90°</span>
+        <span>↻ 旋转</span>
       </button>
       <button id="btn-crop-page" class="btn btn-subtle subbar-btn" type="button" disabled title="在画布上拖拉裁剪框，裁去桌边杂物并重新分析">
         <span>裁边</span>
@@ -255,8 +252,8 @@
         <option value="sans">清晰印刷体</option>
       </select>
 
-      <button id="btn-toggle-arrows" class="btn btn-subtle subbar-btn" type="button" title="显示或隐藏批注与字迹之间的引导箭头（默认关闭，纸面更纯净）">
-        <span>引导线</span>
+      <button id="btn-toggle-arrows" class="btn btn-subtle subbar-btn" type="button" title="循环切换引导线：智能（图外自动显示/图内自动隐藏）→ 全显 → 隐藏">
+        <span>引导线: 智能</span>
       </button>
     </div>
 
@@ -336,8 +333,21 @@
           </div>
         </div>
 
-        <!-- 笔记画布舞台（上传后显示） -->
+        <!-- V1.8.0 左右并排双图分屏：左侧纯原图对照栏（同步缩放与滚动） -->
+        <div id="split-original-pane" class="split-original-pane hidden" aria-label="分屏纯原图对照区">
+          <span class="split-pane-tag">原图</span>
+          <div id="split-original-scroll" class="split-original-scroll">
+            <div class="stage-wrapper">
+              <div id="split-original-canvas" class="stage-canvas split-original-canvas">
+                <img id="split-original-img" class="note-image" alt="手写笔记纯原图对照" draggable="false" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 笔记画布舞台（上传后显示；并排分屏时作为右侧批注版栏） -->
         <div id="stage-scroll" class="stage-scroll hidden">
+          <span class="split-pane-tag is-annotated">批注版</span>
           <div id="stage-wrapper" class="stage-wrapper">
             <div id="stage-canvas" class="stage-canvas">
               <img id="note-image" class="note-image" alt="手写笔记原图" draggable="false" />
@@ -347,10 +357,6 @@
                 <g data-layer="encouragement"></g>
                 <g data-layer="inspiration"></g>
               </svg>
-              <!-- 左右卷帘分屏原图对比拉杆 -->
-              <div id="split-compare-bar" class="split-compare-bar hidden" aria-label="卷帘分屏对比拉杆">
-                <div id="split-compare-handle" class="split-compare-handle" title="左右拖动对比纯原图与四色批注">⇆</div>
-              </div>
             </div>
           </div>
         </div>
@@ -627,8 +633,13 @@
             />
             <button id="btn-clear-search" class="btn-search-clear hidden" type="button" title="清空搜索">✕</button>
           </div>
-          <!-- V3.0 跨页考点标签筛选条 -->
-          <div id="tag-filter-bar" class="tag-filter-bar hidden" role="group" aria-label="按考点标签跨页筛选"></div>
+          <!-- V1.8.0 跨页考点标签栏（默认单行紧凑，点击按四色分类展开） -->
+          <div id="tag-filter-wrap" class="tag-filter-wrap hidden">
+            <div id="tag-filter-bar" class="tag-filter-bar is-compact" role="group" aria-label="按考点标签跨页筛选"></div>
+            <button id="btn-toggle-tags" class="tag-toggle-btn hidden" type="button" title="按四色类别展开或收起全部考点标签">
+              按类展开 ▾
+            </button>
+          </div>
 
           <div class="list-section-head">
             <span id="list-section-title" class="list-section-title">全部批注</span>
@@ -774,8 +785,8 @@
           <div class="shortcut-row"><span class="shortcut-desc">光标中心缩放</span><span class="shortcut-keys"><kbd>滚轮</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">150% 局部 / 适应屏幕</span><span class="shortcut-keys"><kbd>双击空白</kbd></span></div>
           <div class="shortcut-row"><span class="shortcut-desc">自由拖动画布平移</span><span class="shortcut-keys"><kbd>左键拖</kbd> / <kbd>Space</kbd></span></div>
-          <div class="shortcut-row"><span class="shortcut-desc">按住临时对比原图</span><span class="shortcut-keys"><kbd>长按 V</kbd></span></div>
-          <div class="shortcut-row"><span class="shortcut-desc">全屏专注模式</span><span class="shortcut-keys"><kbd>F</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-desc">轻按切换纯原图 / 批注</span><span class="shortcut-keys"><kbd>V</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-desc">浏览器真全屏专注模式</span><span class="shortcut-keys"><kbd>F</kbd></span></div>
         </section>
         <section class="shortcuts-group" aria-label="批注操纵快捷键">
           <h4 class="shortcuts-group-title">批注操纵</h4>
