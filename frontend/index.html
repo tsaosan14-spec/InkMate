@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>墨伴 InkMate V1.8.0 — 四色手写批注与复习工作台</title>
+  <title>墨伴 InkMate V1.8.1 — 四色手写批注与复习工作台</title>
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
@@ -153,21 +153,6 @@
 
     <!-- ==================== 第 2 行：精致编辑 / 分析 / 画笔工具条 ==================== -->
     <div class="subbar" role="region" aria-label="编辑与批注偏好工具条">
-      <div class="btn-group" role="group" aria-label="撤销与重做">
-        <button id="btn-undo" class="btn btn-icon-xs" type="button" disabled title="撤销（Ctrl+Z）">
-          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" aria-hidden="true">
-            <path d="M7.5 6L4 9.5L7.5 13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-            <path d="M4.5 9.5H12.5C14.7 9.5 16.5 11.1 16.5 13.2C16.5 15 15 16.2 13 16.2H10.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-          </svg>
-        </button>
-        <button id="btn-redo" class="btn btn-icon-xs" type="button" disabled title="重做（Ctrl+Y）">
-          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" aria-hidden="true">
-            <path d="M12.5 6L16 9.5L12.5 13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-            <path d="M15.5 9.5H7.5C5.3 9.5 3.5 11.1 3.5 13.2C3.5 15 5 16.2 7 16.2H9.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-          </svg>
-        </button>
-      </div>
-
       <button id="btn-region-mode" class="btn btn-subtle subbar-btn" type="button" disabled title="在笔记图上拖动拉框，针对局部难点生成 2~3 条深度精批">
         <span>框选精批</span>
       </button>
@@ -200,7 +185,7 @@
           class="subbar-input"
           type="text"
           maxlength="120"
-          placeholder="补充要求，如：重点查语法与高级词"
+          placeholder="补充要求，如：重点查语法"
           aria-label="自定义补充要求"
         />
       </div>
@@ -211,7 +196,7 @@
 
       <div class="subbar-divider"></div>
 
-      <!-- 自由手绘笔 / 荧光笔 / 橡皮擦 -->
+      <!-- 自由手绘笔 / 荧光笔 / 橡皮擦 + 紧贴画笔旁的显眼中文「↶ 撤回」「↷ 重做」 -->
       <div class="subbar-group draw-toolbar" role="group" aria-label="自由手绘笔迹工具">
         <div class="tool-segmented">
           <button id="btn-tool-select" class="tool-seg-btn is-active" type="button" data-tool="select" title="选择与编辑批注（默认）">选择</button>
@@ -237,12 +222,21 @@
             <span class="stroke-dot is-thick" aria-hidden="true"></span>
           </button>
         </div>
+        <!-- V1.8.1 紧贴画笔与裁边旁的显眼中文撤回/重做按钮（支持画笔、批注、裁边与旋转全撤销） -->
+        <div class="btn-group undo-redo-group" role="group" aria-label="撤回与重做">
+          <button id="btn-undo" class="btn btn-history subbar-btn" type="button" disabled title="撤回上一步操作，含批注、画笔、裁边与旋转（Ctrl+Z）">
+            <span>↶ 撤回</span>
+          </button>
+          <button id="btn-redo" class="btn btn-history subbar-btn" type="button" disabled title="重做已撤回的操作（Ctrl+Y）">
+            <span>↷ 重做</span>
+          </button>
+        </div>
       </div>
 
-      <button id="btn-rotate-page" class="btn btn-subtle subbar-btn" type="button" disabled title="将当前页原图顺时针无损旋转 90° 并重新分析">
+      <button id="btn-rotate-page" class="btn btn-subtle subbar-btn" type="button" disabled title="将当前页原图顺时针无损旋转 90° 并重新分析（可撤回）">
         <span>↻ 旋转</span>
       </button>
-      <button id="btn-crop-page" class="btn btn-subtle subbar-btn" type="button" disabled title="在画布上拖拉裁剪框，裁去桌边杂物并重新分析">
+      <button id="btn-crop-page" class="btn btn-subtle subbar-btn" type="button" disabled title="在画布上拖拉裁剪框，裁去桌边杂物并重新分析（可撤回）">
         <span>裁边</span>
       </button>
 
@@ -252,8 +246,8 @@
         <option value="sans">清晰印刷体</option>
       </select>
 
-      <button id="btn-toggle-arrows" class="btn btn-subtle subbar-btn" type="button" title="循环切换引导线：智能（图外自动显示/图内自动隐藏）→ 全显 → 隐藏">
-        <span>引导线: 智能</span>
+      <button id="btn-toggle-arrows" class="btn btn-subtle subbar-btn" type="button" title="循环切换引导线：点选（默认仅点中时显示该条 1 条箭头）→ 全显 → 隐藏">
+        <span>引导线: 点选</span>
       </button>
     </div>
 
@@ -633,12 +627,17 @@
             />
             <button id="btn-clear-search" class="btn-search-clear hidden" type="button" title="清空搜索">✕</button>
           </div>
-          <!-- V1.8.0 跨页考点标签栏（默认单行紧凑，点击按四色分类展开） -->
+          <!-- V1.8.1 跨页考点标签：纯上下垂直折叠分类手风琴（彻底零横向滚动条） -->
           <div id="tag-filter-wrap" class="tag-filter-wrap hidden">
-            <div id="tag-filter-bar" class="tag-filter-bar is-compact" role="group" aria-label="按考点标签跨页筛选"></div>
-            <button id="btn-toggle-tags" class="tag-toggle-btn hidden" type="button" title="按四色类别展开或收起全部考点标签">
-              按类展开 ▾
-            </button>
+            <div class="tag-accordion-toolbar">
+              <span class="tag-accordion-label">考点标签分类</span>
+              <div class="tag-accordion-actions">
+                <button id="btn-toggle-tags" class="tag-toggle-btn" type="button" title="一键展开或收起全部颜色分类">
+                  全部展开 ▾
+                </button>
+              </div>
+            </div>
+            <div id="tag-filter-bar" class="tag-filter-bar" role="group" aria-label="按考点标签跨页筛选"></div>
           </div>
 
           <div class="list-section-head">

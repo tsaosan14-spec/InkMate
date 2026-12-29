@@ -34,11 +34,11 @@ function loadImageElement(src) {
   });
 }
 
-/** 按三态 arrowMode / showArrows 决定单条批注在导出时是否绘制引导线 */
-function shouldDrawArrowOnExport(ann, { showArrows = false, arrowMode = null } = {}) {
-  if (arrowMode === "all" || showArrows) return true;
-  if (arrowMode === "none") return false;
-  return isAnnotationOutsideImage(ann?.box);
+/** V1.8.1 导出引导线判定：仅在 arrowMode === "all" 或显式 showArrows === true 时绘制，默认 "selected"/"none" 导出纯净无满屏杂线 */
+function shouldDrawArrowOnExport(_ann, { showArrows = false, arrowMode = null } = {}) {
+  if (arrowMode === "all") return true;
+  if (arrowMode === "none" || arrowMode === "selected") return false;
+  return Boolean(showArrows);
 }
 
 /**
@@ -272,7 +272,7 @@ function buildOverlayCanvas(state, imgElement) {
     transparentBg: true,
     compareOriginal: state.compareOriginal,
     showArrows: Boolean(state.showArrows),
-    arrowMode: state.arrowMode || "auto",
+    arrowMode: state.arrowMode || "selected",
   });
   ctx.restore();
 
@@ -357,7 +357,7 @@ export async function renderPageToBlob(
     transparentBg: !includeBase && !isJpeg,
     compareOriginal,
     showArrows: Boolean(showArrows),
-    arrowMode: arrowMode || (showArrows ? "all" : "auto"),
+    arrowMode: arrowMode || (showArrows ? "all" : "selected"),
   });
   ctx.restore();
 
@@ -469,7 +469,7 @@ export async function renderPageToDataUrl(
     transparentBg: !includeBase && !isJpeg,
     compareOriginal: false,
     showArrows,
-    arrowMode: arrowMode || (showArrows ? "all" : "auto"),
+    arrowMode: arrowMode || (showArrows ? "all" : "selected"),
   });
   ctx.restore();
 
@@ -506,7 +506,7 @@ export async function exportMergedPng(state, imgElement) {
     transparentBg: false,
     compareOriginal: state.compareOriginal,
     showArrows: Boolean(state.showArrows),
-    arrowMode: state.arrowMode || "auto",
+    arrowMode: state.arrowMode || "selected",
   });
   ctx.restore();
 

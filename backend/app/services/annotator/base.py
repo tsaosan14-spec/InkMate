@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from PIL import Image, ImageOps
+import numpy as np
 
 import app.config as app_config
 from app.config import CATEGORY_META
@@ -290,6 +291,357 @@ def sanitize_quote(raw_quote: Any, max_len: int = 48) -> str:
     return collapsed
 
 
+def sanitize_line_text(raw: Any, max_len: int = 180) -> str:
+    """清洗目标批注所在的整行完整原文（V1.8.1 行内比例校准核心依据）。"""
+    if raw is None:
+        return ""
+    collapsed = re.sub(r"\s+", " ", str(raw).strip()).strip("\"'“”")
+    if len(collapsed) > max_len:
+        collapsed = collapsed[:max_len].strip()
+    return collapsed
+
+
+_NARROW_VISUAL_CHARS = set("iltfjI1.,:;!|'\"()[]{}`")
+_WIDE_VISUAL_CHARS = set("MW@#%&")
+
+
+def _char_visual_width(ch: str) -> float:
+    """按字体排版经验估算单个字符的相对视觉宽度权重。"""
+    if ch.isspace():
+        return 0.42
+    if ch in _NARROW_VISUAL_CHARS:
+        return 0.48
+    if ch in _WIDE_VISUAL_CHARS:
+        return 1.05
+    if ord(ch) < 128:
+        return 0.78
+    return 1.55
+
+
+def _build_visual_prefix_widths(text: str) -> list[float]:
+    """构建字符串逐字符累积视觉宽数组，长度 len(text) + 1。"""
+    prefix = [0.0]
+    acc = 0.0
+    for ch in text:
+        acc += _char_visual_width(ch)
+        prefix.append(acc)
+    return prefix
+
+
+def _locate_substring_visual_ratio(
+    line_text: str,
+    target: str,
+    prefer_ratio: float | None = None,
+) -> tuple[float, float] | None:
+    """在 line_text 中定位 target（先精确子串，再词级去标点滑动匹配），返回视觉宽相对区间 [r0, r1]。"""
+    line = (line_text or "").strip()
+    needle = (target or "").strip()
+    if not line or not needle:
+        return None
+
+    prefix = _build_visual_prefix_widths(line)
+    total_w = prefix[-1]
+    if total_w <= 1e-6:
+        return None
+
+    def _span_to_ratio(s_idx: int, e_idx: int) -> tuple[float, float]:
+        r0 = max(0.0, min(1.0, prefix[s_idx] / total_w))
+        r1 = max(r0, min(1.0, prefix[e_idx] / total_w))
+        return (r0, r1)
+
+    def _pick_closest(spans: list[tuple[int, int]]) -> tuple[int, int]:
+        if len(spans) == 1 or prefer_ratio is None:
+            return spans[0]
+        return min(
+            spans,
+            key=lambda sp: abs(0.5 * (prefix[sp[0]] + prefix[sp[1]]) / total_w - prefer_ratio),
+        )
+
+    # 1. 大小写不敏感精确子串匹配（支持多次出现时择近优先）
+    line_low = line.lower()
+    needle_low = needle.lower()
+    exact_spans: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        idx = line_low.find(needle_low, pos)
+        if idx == -1:
+            break
+        exact_spans.append((idx, idx + len(needle_low)))
+        pos = idx + 1
+    if exact_spans:
+        best_s, best_e = _pick_closest(exact_spans)
+        return _span_to_ratio(best_s, best_e)
+
+    # 2. 去标点词级滑动匹配（兼容逗号、引号、细微符号差异）
+    token_pattern = re.compile(r"[A-Za-z0-9']+|[\u4e00-\u9fff]+")
+    line_tokens = [(m.group(0).lower(), m.start(), m.end()) for m in token_pattern.finditer(line)]
+    needle_words = [m.group(0).lower() for m in token_pattern.finditer(needle)]
+    if not line_tokens or not needle_words:
+        return None
+
+    nw_len = len(needle_words)
+    # 2a. 优先找完整连续词序列匹配
+    if len(line_tokens) >= nw_len:
+        seq_spans: list[tuple[int, int]] = []
+        for i in range(len(line_tokens) - nw_len + 1):
+            window_words = [line_tokens[i + k][0] for k in range(nw_len)]
+            if window_words == needle_words:
+                seq_spans.append((line_tokens[i][1], line_tokens[i + nw_len - 1][2]))
+        if seq_spans:
+            best_s, best_e = _pick_closest(seq_spans)
+            return _span_to_ratio(best_s, best_e)
+
+    # 2b. 若模型漏抄/多抄了 1 个小词，使用宽松词窗滑移寻找最高命中率区间
+    if nw_len >= 2:
+        best_score = 0.0
+        best_span: tuple[int, int] | None = None
+        needle_set = set(needle_words)
+        win_max = min(len(line_tokens), nw_len + 2)
+        for win_len in range(max(1, nw_len - 1), win_max + 1):
+            for i in range(len(line_tokens) - win_len + 1):
+                sub_words = [line_tokens[i + k][0] for k in range(win_len)]
+                hits = sum(1 for w in needle_words if w in sub_words)
+                coverage = hits / float(nw_len)
+                precision = sum(1 for w in sub_words if w in needle_set) / float(win_len)
+                if coverage < 0.66:
+                    continue
+                s_idx = line_tokens[i][1]
+                e_idx = line_tokens[i + win_len - 1][2]
+                center_r = 0.5 * (prefix[s_idx] + prefix[e_idx]) / total_w
+                dist_pen = 0.0 if prefer_ratio is None else abs(center_r - prefer_ratio) * 0.15
+                score = coverage * 1.2 + precision * 0.4 - dist_pen
+                if score > best_score:
+                    best_score = score
+                    best_span = (s_idx, e_idx)
+        if best_span is not None:
+            return _span_to_ratio(best_span[0], best_span[1])
+
+    return None
+
+
+def _decode_gray_for_calibration(image_bytes: bytes | None) -> tuple[np.ndarray, bool] | None:
+    """一次性将原始图片做 EXIF 校正并降采样至宽约 960px 灰度图，同时判别深色/浅色底。"""
+    if not image_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img).convert("L")
+            w, h = img.size
+            max_side = 960
+            if max(w, h) > max_side:
+                scale = max_side / float(max(w, h))
+                img = img.resize(
+                    (max(32, int(round(w * scale))), max(32, int(round(h * scale)))),
+                    Image.Resampling.BILINEAR,
+                )
+            gray = np.asarray(img, dtype=np.float32)
+    except Exception:
+        return None
+    is_dark_mode = float(np.median(gray)) < 95.0 and float(np.percentile(gray, 70)) < 118.0
+    return gray, is_dark_mode
+
+
+def _detect_line_horizontal_span(
+    anchor: Rect,
+    analysis: ImageAnalysis,
+    gray_context: tuple[np.ndarray, bool] | None = None,
+) -> tuple[float, float] | None:
+    """在 anchor 对应水平行带内做列墨迹投影（去孤立噪点），返回该行真实起止 [line_x0, line_x1]。"""
+    y0 = max(0.0, anchor.y - 0.008)
+    y1 = min(1.0, anchor.y2 + 0.008)
+    pb = analysis.paper_bounds
+
+    # 优先用高分辨率原图灰度条带投影，精准捕捉每行首尾字符边界
+    if gray_context is not None:
+        gray, is_dark_mode = gray_context
+        h, w = gray.shape
+        r0 = max(0, min(h - 1, int(math.floor(y0 * h))))
+        r1 = max(r0 + 1, min(h, int(math.ceil(y1 * h))))
+        strip = gray[r0:r1, :]
+
+        # 浅色纸面屏蔽纸外深黑桌面列，避免把黑桌面边缘算成行首/行尾
+        c_min = 0
+        c_max = w
+        if (not is_dark_mode) and pb is not None:
+            c_min = max(0, int(math.floor(pb.x * w)))
+            c_max = min(w, int(math.ceil(pb.x2 * w)))
+            if c_max - c_min < 8:
+                c_min, c_max = 0, w
+
+        valid_strip = strip[:, c_min:c_max]
+        if valid_strip.size > 0:
+            if is_dark_mode:
+                bg = float(np.percentile(valid_strip, 35))
+                diff = np.clip(valid_strip - bg, 0.0, 255.0)
+            else:
+                bg = float(np.percentile(valid_strip, 78))
+                diff = np.clip(bg - valid_strip, 0.0, 255.0)
+
+            p97 = float(np.percentile(diff, 97))
+            if p97 >= 16.0:
+                thresh = max(18.0, min(46.0, p97 * 0.40 + 12.0))
+                ink_strip = (diff > thresh).astype(np.float32)
+                col_counts = ink_strip.sum(axis=0)
+                min_px = max(1.0, min(2.0, (r1 - r0) * 0.06))
+                active_cols = np.where(col_counts >= min_px)[0]
+                if active_cols.size >= 4:
+                    # 去除孤立 1~2px 宽度且远离相邻字符的噪点段
+                    filtered = _filter_isolated_1d_cols(active_cols, max_noise_width=2, neighbor_gap=20)
+                    if filtered.size >= 4:
+                        line_x0 = (c_min + int(filtered[0])) / float(w)
+                        line_x1 = (c_min + int(filtered[-1]) + 1) / float(w)
+                        return (max(0.0, line_x0), min(1.0, line_x1))
+
+    # 无原图字节或条带无信号时，回退用 analysis.ink_grid 对应行投影
+    if analysis.ink_grid and analysis.ink_grid[0]:
+        grid = np.asarray(analysis.ink_grid, dtype=np.float32)
+        if grid.ndim == 2 and grid.shape[0] >= 2 and grid.shape[1] >= 2:
+            gh, gw = grid.shape
+            gr0 = max(0, min(gh - 1, int(math.floor(y0 * gh))))
+            gr1 = max(gr0 + 1, min(gh, int(math.ceil(y1 * gh))))
+            col_proj = grid[gr0:gr1, :].mean(axis=0)
+            active = np.where(col_proj > 0.02)[0]
+            if active.size >= 2:
+                return (float(active[0]) / gw, float(active[-1] + 1) / gw)
+
+    return None
+
+
+def _filter_isolated_1d_cols(
+    active_cols: np.ndarray,
+    *,
+    max_noise_width: int = 2,
+    neighbor_gap: int = 20,
+) -> np.ndarray:
+    """过滤 1D 活跃列索引中孤立 1~2px 噪点，保留正常字符笔画与单词。"""
+    if active_cols.size <= 3:
+        return active_cols
+
+    # 将连续活跃列合并为段 (start, end)
+    segments: list[tuple[int, int]] = []
+    seg_start = int(active_cols[0])
+    seg_end = seg_start
+    for val in active_cols[1:]:
+        v = int(val)
+        if v <= seg_end + 1:
+            seg_end = v
+        else:
+            segments.append((seg_start, seg_end))
+            seg_start = seg_end = v
+    segments.append((seg_start, seg_end))
+
+    kept: list[int] = []
+    for i, (s, e) in enumerate(segments):
+        width = e - s + 1
+        near_prev = i > 0 and (s - segments[i - 1][1]) <= neighbor_gap
+        near_next = i + 1 < len(segments) and (segments[i + 1][0] - e) <= neighbor_gap
+        if width > max_noise_width or near_prev or near_next:
+            kept.extend(range(s, e + 1))
+
+    return np.asarray(kept, dtype=int) if kept else active_cols
+
+
+def calibrate_anchor_by_line_text(
+    anchor: Rect,
+    line_text: str,
+    quote: str,
+    analysis: ImageAnalysis,
+    *,
+    image_bytes: bytes | None = None,
+    cloze_quote: str = "",
+    cloze_box: Rect | None = None,
+    gray_context: tuple[np.ndarray, bool] | None = None,
+) -> tuple[Rect, Rect | None]:
+    """V1.8.1 行内文字比例反推精准校准（宁宽勿偏，彻底根治长句偏左错圈）。
+
+    原理：
+    - Step A：在 anchor 对应纵坐标带内对真实像素（或 ink_grid）做列墨迹投影，得整行起止 [line_x0, line_x1]；
+    - Step B：按字符视觉宽权重在 line_text 中定位 quote 的相对比例 [r0, r1]，反推整行内精准水平区间；
+    - Step C：左右加宽裕安全余量（宁可略宽绝不偏漏）；未命中时保留原 anchor 并温和外扩 +0.014；
+    - Step D：同步按 cloze_quote（或 quote）在校准后的行区间内计算词级精准 cloze_box。
+    """
+    cleaned_line = sanitize_line_text(line_text)
+    cleaned_quote = sanitize_quote(quote)
+    cleaned_cloze_q = sanitize_quote(cloze_quote, max_len=28)
+
+    if gray_context is None and image_bytes:
+        gray_context = _decode_gray_for_calibration(image_bytes)
+
+    line_span = _detect_line_horizontal_span(anchor, analysis, gray_context=gray_context)
+    calibrated_anchor = anchor
+    calibrated_cloze = cloze_box
+    anchor_was_calibrated = False
+
+    if (
+        line_span is not None
+        and cleaned_line
+        and cleaned_quote
+        and len(cleaned_line) >= len(cleaned_quote) + 4
+        and (line_span[1] - line_span[0]) >= 0.16
+    ):
+        line_x0, line_x1 = line_span
+        line_w = line_x1 - line_x0
+        prefer_r = max(0.0, min(1.0, (anchor.cx - line_x0) / max(1e-6, line_w)))
+        ratio = _locate_substring_visual_ratio(cleaned_line, cleaned_quote, prefer_ratio=prefer_r)
+
+        if ratio is not None:
+            r0, r1 = ratio
+            calc_x0 = line_x0 + r0 * line_w
+            calc_x1 = line_x0 + r1 * line_w
+            span_w = max(0.02, calc_x1 - calc_x0)
+            # 宁宽勿偏：左右各留宽裕安全余量，确保红圈/下划线稳稳包住整个问题词组
+            pad = max(0.015, min(0.030, span_w * 0.16))
+            target_x0 = max(0.01, max(line_x0 - 0.012, calc_x0 - pad))
+            target_x1 = min(0.99, min(line_x1 + 0.012, calc_x1 + pad))
+            calibrated_anchor = Rect(
+                target_x0,
+                anchor.y,
+                max(0.035, target_x1 - target_x0),
+                anchor.h,
+            ).clamped(0.01)
+            anchor_was_calibrated = True
+
+            # Step D：同步校准词级精准 cloze_box（优先 cloze_quote，否则从 quote 定位）
+            cloze_target = cleaned_cloze_q or cleaned_quote
+            cloze_ratio = _locate_substring_visual_ratio(
+                cleaned_line,
+                cloze_target,
+                prefer_ratio=0.5 * (r0 + r1),
+            )
+            if cloze_ratio is not None:
+                cr0, cr1 = cloze_ratio
+                cx0 = max(0.01, line_x0 + cr0 * line_w - 0.008)
+                cx1 = min(0.99, line_x0 + cr1 * line_w + 0.008)
+                cw = max(0.035, min(0.22, cx1 - cx0))
+                ch = min(calibrated_anchor.h, 0.048)
+                cy = calibrated_anchor.y + max(0.0, (calibrated_anchor.h - ch) * 0.5)
+                calibrated_cloze = Rect(cx0, cy, cw, ch).clamped(0.01)
+
+    if not anchor_was_calibrated:
+        # 未能从整行原文匹配时：保留原 anchor 并左右各温和放宽 +0.014（宁宽勿漏）
+        calibrated_anchor = Rect(
+            anchor.x - 0.014,
+            anchor.y,
+            anchor.w + 0.028,
+            anchor.h,
+        ).clamped(0.01)
+
+    # 若原 cloze_box 与校准后 anchor 错位无交集（或缺失），从校准后 anchor 自动派生紧凑词框
+    if calibrated_cloze is None:
+        calibrated_cloze = derive_compact_cloze_box(calibrated_anchor)
+    else:
+        has_overlap = not (
+            calibrated_cloze.x2 <= calibrated_anchor.x
+            or calibrated_anchor.x2 <= calibrated_cloze.x
+            or calibrated_cloze.y2 <= calibrated_anchor.y
+            or calibrated_anchor.y2 <= calibrated_cloze.y
+        )
+        if not has_overlap:
+            calibrated_cloze = derive_compact_cloze_box(calibrated_anchor)
+
+    return calibrated_anchor, calibrated_cloze
+
+
 _DEFAULT_CLOZE_HINT_BY_CATEGORY: dict[str, str] = {
     "correction": "易错词",
     "supplement": "核心表达",
@@ -392,10 +744,10 @@ def normalize_crop_box(crop_box: Rect) -> Rect:
 
 def prepare_full_image_base64(
     image_bytes: bytes,
-    max_side: int = 896,
-    quality: int = 78,
+    max_side: int = 1440,
+    quality: int = 88,
 ) -> str:
-    """按 EXIF 方向校正后等比缩放到长边 <= 896px，转为轻巧清晰 JPEG 并编码 base64。"""
+    """按 EXIF 方向校正后等比缩放到长边 <= 1440px，转为高清清晰 JPEG 并编码 base64。"""
     with Image.open(io.BytesIO(image_bytes)) as img:
         img = ImageOps.exif_transpose(img).convert("RGB")
         w, h = img.size
@@ -413,10 +765,10 @@ def prepare_full_image_base64(
 def prepare_cropped_image_base64(
     image_bytes: bytes,
     crop_box: Rect,
-    max_side: int = 896,
-    quality: int = 80,
+    max_side: int = 1440,
+    quality: int = 90,
 ) -> str:
-    """按 EXIF 方向校正后精确裁剪局部高清子图，缩放长边 <= 896px 并转 JPEG base64。"""
+    """按 EXIF 方向校正后精确裁剪局部高清子图，缩放长边 <= 1440px 并转高清 JPEG base64。"""
     norm_crop = normalize_crop_box(crop_box)
     with Image.open(io.BytesIO(image_bytes)) as img:
         img = ImageOps.exif_transpose(img).convert("RGB")
@@ -596,12 +948,14 @@ def build_draft_annotations_from_raw(
     crop_box: Rect | None = None,
     max_items: int = 6,
     id_prefix: str = "ann",
+    image_bytes: bytes | None = None,
 ) -> list[AnnotationItem]:
-    """将模型返回的原始批注列表规范化为 AnnotationItem 草稿列表。"""
+    """将模型返回的原始批注列表规范化为 AnnotationItem 草稿列表，并自动执行行内精准锚点校准。"""
     seed_src = f"{analysis.image_id or 'inkmate'}:{source}:{id_prefix}"
     seed_int = int.from_bytes(hashlib.sha256(seed_src.encode("utf-8")).digest()[:8], "big")
     rng = random.Random(seed_int)
     paper = analysis.paper_bounds
+    gray_context = _decode_gray_for_calibration(image_bytes) if image_bytes else None
 
     draft_items: list[AnnotationItem] = []
     for raw in raw_items[:max_items]:
@@ -616,7 +970,7 @@ def build_draft_annotations_from_raw(
         if anchor is None:
             continue
 
-        # 解析词级精准挖空框（优先用模型给出的 cloze_box_2d，缺省时从 anchor 收紧派生）
+        # 解析词级精准挖空框（优先用模型给出的 cloze_box_2d，缺省时后续由校准器从 anchor 派生）
         raw_cloze_box2d = raw.get("cloze_box_2d")
         if raw_cloze_box2d is not None:
             if crop_box is not None:
@@ -625,16 +979,28 @@ def build_draft_annotations_from_raw(
                 cloze_rect = box2d_to_page_rect(raw_cloze_box2d, paper_bounds=paper)
         else:
             cloze_rect = None
-        if cloze_rect is None:
-            cloze_rect = derive_compact_cloze_box(anchor)
-        else:
-            if cloze_rect.w > 0.24 or cloze_rect.h > 0.065:
-                cloze_rect = Rect(
-                    cloze_rect.x,
-                    cloze_rect.y,
-                    min(cloze_rect.w, 0.22),
-                    min(cloze_rect.h, 0.055),
-                ).clamped(0.01)
+        if cloze_rect is not None and (cloze_rect.w > 0.24 or cloze_rect.h > 0.065):
+            cloze_rect = Rect(
+                cloze_rect.x,
+                cloze_rect.y,
+                min(cloze_rect.w, 0.22),
+                min(cloze_rect.h, 0.055),
+            ).clamped(0.01)
+
+        line_text = sanitize_line_text(raw.get("line_text"))
+        quote = sanitize_quote(raw.get("quote"))
+        cloze_quote = sanitize_quote(raw.get("cloze_quote"), max_len=28)
+
+        # V1.8.1 行内文字比例反推精准校准（彻底消除长句偏左错圈）
+        anchor, cloze_rect = calibrate_anchor_by_line_text(
+            anchor,
+            line_text,
+            quote,
+            analysis,
+            cloze_quote=cloze_quote,
+            cloze_box=cloze_rect,
+            gray_context=gray_context,
+        )
 
         category = str(raw.get("category", "supplement")).strip().lower()
         if category not in CATEGORY_META:
@@ -674,7 +1040,8 @@ def build_draft_annotations_from_raw(
                 source=source,
                 tags=sanitize_tags(raw.get("tags")),
                 mastery="new",
-                quote=sanitize_quote(raw.get("quote")),
+                line_text=line_text,
+                quote=quote,
                 cloze_box=cloze_rect,
                 cloze_hint=sanitize_cloze_hint(raw.get("cloze_hint"), category=category),
             )
@@ -719,8 +1086,11 @@ def build_vision_prompt(
         f"{custom_hint_block}\n"
         "【核心规范】\n"
         "1. 尽量覆盖四色：correction(红纠错)/supplement(蓝补充)/encouragement(绿鼓励)/inspiration(紫启发)，text 限 12~32 汉字。\n"
-        "2. 精准对齐（先 quote 后 box_2d）：每条先摘录原图被批注的精确短词 quote（如 \"what was similar\"），再输出紧贴该 quote 水平起止位置的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数，严禁偏移到同行其他词或桌面/打孔）。\n"
-        "3. 词级精准挖空：每条输出 cloze_box_2d [ymin,xmin,ymax,xmax]（仅框住最核心的 1~2 个关键词/可替换词/易错词，绝不盖整行！）与 cloze_hint（<=8 字，如 \"可替换词\"/\"易错时态\"/\"核心公式\"）。\n"
+        "2. 精准对齐（先 line_text 再 quote 再 box_2d）：\n"
+        "   - 先从左到右逐字完整抄录该批注所在的整行原文 line_text（绝不省略前后词）；\n"
+        "   - 再从该行摘出包含问题词及紧邻 1 个上下文词的精确短语 quote（如 \"also go up\"、\", what was\"）；\n"
+        "   - 再输出紧贴该 quote 的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数），原则是宁可略宽/线画长一点，绝不偏到前面的词而漏圈问题词，严禁框选桌面或打孔。\n"
+        "3. 词级精准挖空：鼓励填写核心挖空词 cloze_quote、词级 cloze_box_2d [ymin,xmin,ymax,xmax]（仅框住最核心的 1~2 个关键词/可替换词/易错词，绝不盖整行！）与 cloze_hint（<=8 字，如 \"可替换词\"/\"易错时态\"/\"核心公式\"）。\n"
         "4. mark_type 仅限 circle/underline/wavy/check/bracket；附 1~2 个简短标签 tags（<=10 字）与顶层 page_summary（<=18 字）。\n"
         "5. 仅输出纯 JSON：{\"page_summary\":\"...\",\"annotations\":[...]}，无额外文字。"
         f"{paper_hint}"
@@ -748,8 +1118,8 @@ def build_region_vision_prompt(
         f"{custom_hint_block}\n"
         "【规范】\n"
         "1. 优先给出 correction(红纠错) 与 supplement(蓝补充)/inspiration(紫启发)，text 限 14~34 汉字。\n"
-        "2. 每条先输出精确原词 quote，再输出当前局部图坐标系下紧贴该词的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数）。\n"
-        "3. 输出词级挖空 cloze_box_2d（仅框住核心 1~2 词）与 cloze_hint（<=8 字）、mark_type 与 tags。\n"
+        "2. 每条先逐字抄录该行完整原文 line_text，再摘出包含问题词及紧邻 1 词的精确短语 quote，再输出当前局部图坐标系下的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数，宁可略宽绝不偏漏）。\n"
+        "3. 填写核心挖空词 cloze_quote、词级挖空 cloze_box_2d（仅框核心 1~2 词）与 cloze_hint（<=8 字）、mark_type 与 tags。\n"
         "4. 仅输出纯 JSON：{\"annotations\":[...]}，无额外文字。"
     )
 

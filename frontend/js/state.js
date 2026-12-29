@@ -207,6 +207,7 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
     category,
     color: String(raw?.color || catMeta.color),
     text: String(raw?.text ?? ""),
+    line_text: String(raw?.line_text ?? "").trim().slice(0, 180),
     quote: String(raw?.quote ?? "").trim().slice(0, 80),
     cloze_box: clozeBox,
     cloze_hint: String(raw?.cloze_hint ?? "").trim().slice(0, 12),
@@ -244,6 +245,28 @@ export function normalizeFreehandStroke(raw, categories = DEFAULT_CATEGORIES) {
   };
 }
 
+/** V1.8.1 规范化引导线三态（将旧版本 "auto" 自动平滑迁移为默认 "selected" 点选单箭头） */
+export function normalizeArrowMode(rawMode, fallbackShowArrows = false) {
+  if (rawMode === "all") return "all";
+  if (rawMode === "none") return "none";
+  if (rawMode === "selected") return "selected";
+  if (rawMode === "auto") return "selected";
+  return fallbackShowArrows ? "all" : "selected";
+}
+
+/** 提取单页图片元信息快照（复用字符串引用，供裁剪/旋转撤回重做栈轻盈保存） */
+function buildImageMetaFromPage(pageLike) {
+  if (!pageLike) return null;
+  return {
+    imageUrl: String(pageLike.imageUrl || pageLike.imageDataUrl || ""),
+    imageDataUrl: String(pageLike.imageDataUrl || ""),
+    imageId: String(pageLike.imageId || ""),
+    imageWidth: Math.max(100, Number(pageLike.imageWidth) || 1200),
+    imageHeight: Math.max(100, Number(pageLike.imageHeight) || 1600),
+    pageSummary: String(pageLike.pageSummary || ""),
+  };
+}
+
 /** 规范化单页笔记本对象 */
 function createNormalizedPage(raw, categories = DEFAULT_CATEGORIES) {
   const annotations = Array.isArray(raw?.annotations)
@@ -265,11 +288,36 @@ function createNormalizedPage(raw, categories = DEFAULT_CATEGORIES) {
 
   const imageDataUrl = String(raw?.imageDataUrl || "");
   const imageUrl = String(raw?.imageUrl || raw?.objectUrl || imageDataUrl);
+  const pageSummary = String(raw?.pageSummary || raw?.page_summary || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 18);
+  const imageId = String(raw?.imageId || raw?.image_id || "");
+  const imageWidth = Math.max(100, Number(raw?.imageWidth || raw?.width) || 1200);
+  const imageHeight = Math.max(100, Number(raw?.imageHeight || raw?.height) || 1600);
+  const baseImageMeta = buildImageMetaFromPage({
+    imageUrl,
+    imageDataUrl,
+    imageId,
+    imageWidth,
+    imageHeight,
+    pageSummary,
+  });
 
   const initialHistory =
     Array.isArray(raw?.history) && raw.history.length > 0
-      ? deepClone(raw.history)
-      : [{ annotations: deepClone(annotations), freehandStrokes: deepClone(freehandStrokes) }];
+      ? deepClone(raw.history).map((snap) => ({
+          annotations: Array.isArray(snap?.annotations) ? snap.annotations : [],
+          freehandStrokes: Array.isArray(snap?.freehandStrokes) ? snap.freehandStrokes : [],
+          imageMeta: snap?.imageMeta ? { ...snap.imageMeta } : { ...baseImageMeta },
+        }))
+      : [
+          {
+            annotations: deepClone(annotations),
+            freehandStrokes: deepClone(freehandStrokes),
+            imageMeta: { ...baseImageMeta },
+          },
+        ];
 
   const historyIndex =
     typeof raw?.historyIndex === "number"
@@ -279,12 +327,12 @@ function createNormalizedPage(raw, categories = DEFAULT_CATEGORIES) {
   return {
     id: String(raw?.id || `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
     filename: String(raw?.filename || raw?.fileName || "未命名笔记.png"),
-    pageSummary: String(raw?.pageSummary || raw?.page_summary || "").replace(/\s+/g, " ").trim().slice(0, 18),
+    pageSummary,
     imageDataUrl,
     imageUrl,
-    imageId: String(raw?.imageId || raw?.image_id || ""),
-    imageWidth: Math.max(100, Number(raw?.imageWidth || raw?.width) || 1200),
-    imageHeight: Math.max(100, Number(raw?.imageHeight || raw?.height) || 1600),
+    imageId,
+    imageWidth,
+    imageHeight,
     gridRows: Number(raw?.gridRows || raw?.grid_rows) || 64,
     gridCols: Number(raw?.gridCols || raw?.grid_cols) || 48,
     annotations,
@@ -317,8 +365,8 @@ class AppStore {
       style: "gentle",
       customHint: "",
       fontPreset: "kaiti",
-      showArrows: false, // 兼容旧契约：图内批注默认不显杂线；图外批注由 arrowMode="auto" 智能引导
-      arrowMode: "auto", // V1.8.0 三态引导线：auto（图外自动显示/图内自动隐藏）| all（全显）| none（全隐）
+      showArrows: false, // 兼容旧契约：默认关闭常驻满屏引导线
+      arrowMode: "selected", // V1.8.1 三态引导线：selected（默认仅点选某条时显示该条）| all（全显）| none（全隐）
       activeTool: "select", // select | region | crop | pen | highlighter | eraser
       drawCategory: "correction",
       drawWidthLevel: "medium", // V1.6.0 自由手绘笔 3 档粗细：thin | medium | thick
@@ -494,17 +542,39 @@ class AppStore {
     this.historyIndex = page.historyIndex;
   }
 
-  /** 释放单个页面持有的独立 blob: ObjectURL */
-  _revokePageBlobUrl(page) {
-    if (!page?.imageUrl || !page.imageUrl.startsWith("blob:")) return;
-    const stillUsedElsewhere = this.state.pages.some(
-      (p) => p !== page && p.imageUrl === page.imageUrl
-    );
-    if (!stillUsedElsewhere) {
-      try {
-        URL.revokeObjectURL(page.imageUrl);
-      } catch {
-        // 忽略释放异常
+  /** 释放单个页面及其历史栈持有的独立 blob: ObjectURL（仅删页/清空整本时彻底释放） */
+  _revokePageBlobUrl(page, { includeHistory = false } = {}) {
+    if (!page) return;
+    const candidates = new Set();
+    if (page.imageUrl && page.imageUrl.startsWith("blob:")) {
+      candidates.add(page.imageUrl);
+    }
+    if (includeHistory && Array.isArray(page.history)) {
+      for (const snap of page.history) {
+        const u = snap?.imageMeta?.imageUrl;
+        if (u && u.startsWith("blob:")) {
+          candidates.add(u);
+        }
+      }
+    }
+
+    for (const url of candidates) {
+      const usedByOtherPage = this.state.pages.some(
+        (p) =>
+          p !== page &&
+          (p.imageUrl === url ||
+            (Array.isArray(p.history) && p.history.some((s) => s?.imageMeta?.imageUrl === url)))
+      );
+      const usedInOwnHistory =
+        !includeHistory &&
+        Array.isArray(page.history) &&
+        page.history.some((s) => s?.imageMeta?.imageUrl === url);
+      if (!usedByOtherPage && !usedInOwnHistory) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // 忽略释放异常
+        }
       }
     }
   }
@@ -593,13 +663,49 @@ class AppStore {
     this.notify("usage");
   }
 
-  /** V2.2 替换指定页的原图（用于 90° 旋转或手动裁边后清除旧不匹配坐标的批注并更新尺寸） */
-  replacePageImage(pageId, { imageUrl, imageDataUrl = "", width, height, filename }) {
+  /** V1.8.1 捕获当前激活页的图片元信息快照（供裁剪/旋转撤销重做栈复用） */
+  captureCurrentPageImageMeta() {
+    const page = this.getActivePage();
+    if (!page) return null;
+    this._flushActivePageFromState();
+    return buildImageMetaFromPage(page);
+  }
+
+  /** V2.2 / V1.8.1 替换指定页的原图（支持 preserveHistory=true 完整保留裁剪/旋转前原图历史，一键可撤回可重做！） */
+  replacePageImage(
+    pageId,
+    { imageUrl, imageDataUrl = "", width, height, filename },
+    { preserveHistory = true } = {}
+  ) {
     const found = this.findPageById(pageId);
     if (!found) return false;
     const { page } = found;
     this._flushActivePageFromState();
-    this._revokePageBlobUrl(page);
+
+    // 保留历史前，先确保当前修改前原图状态已完整带有 imageMeta 存入当前历史步
+    if (preserveHistory) {
+      const prevMeta = buildImageMetaFromPage(page);
+      if (!Array.isArray(page.history) || page.history.length === 0) {
+        page.history = [
+          {
+            annotations: deepClone(page.annotations),
+            freehandStrokes: deepClone(page.freehandStrokes),
+            imageMeta: prevMeta,
+          },
+        ];
+        page.historyIndex = 0;
+      } else {
+        const curIdx = clamp(page.historyIndex, 0, page.history.length - 1);
+        page.history[curIdx] = {
+          annotations: deepClone(page.annotations),
+          freehandStrokes: deepClone(page.freehandStrokes),
+          imageMeta: prevMeta,
+        };
+        page.historyIndex = curIdx;
+      }
+    } else {
+      this._revokePageBlobUrl(page, { includeHistory: true });
+    }
 
     page.imageUrl = imageUrl || imageDataUrl;
     page.imageDataUrl = imageDataUrl || "";
@@ -607,11 +713,29 @@ class AppStore {
     page.imageWidth = Math.max(100, Number(width) || page.imageWidth);
     page.imageHeight = Math.max(100, Number(height) || page.imageHeight);
     if (filename) page.filename = filename;
-    // 旋转/裁边后旧坐标已不再对齐，清空旧批注与自由手绘并重置本页历史栈
+
+    // 旋转/裁边后旧坐标不再对齐，清空当前页批注与手绘并作为新历史步压入撤销栈
     page.annotations = [];
     page.freehandStrokes = [];
-    page.history = [{ annotations: [], freehandStrokes: [] }];
-    page.historyIndex = 0;
+    const nextMeta = buildImageMetaFromPage(page);
+
+    if (preserveHistory) {
+      if (page.historyIndex < page.history.length - 1) {
+        page.history = page.history.slice(0, page.historyIndex + 1);
+      }
+      page.history.push({
+        annotations: [],
+        freehandStrokes: [],
+        imageMeta: nextMeta,
+      });
+      if (page.history.length > MAX_HISTORY_STEPS) {
+        page.history.shift();
+      }
+      page.historyIndex = page.history.length - 1;
+    } else {
+      page.history = [{ annotations: [], freehandStrokes: [], imageMeta: nextMeta }];
+      page.historyIndex = 0;
+    }
 
     if (this.getActivePage()?.id === page.id) {
       this._loadActivePageIntoState();
@@ -706,10 +830,11 @@ class AppStore {
     this.notify("font");
   }
 
-  /** V1.8.0 循环切换三态引导线：auto（智能）-> all（全显）-> none（隐藏）-> auto */
+  /** V1.8.1 循环切换三态引导线：selected（点选）-> all（全显）-> none（隐藏）-> selected */
   cycleArrowMode() {
-    const order = ["auto", "all", "none"];
-    const curIdx = order.indexOf(this.state.arrowMode);
+    const order = ["selected", "all", "none"];
+    const curMode = normalizeArrowMode(this.state.arrowMode, this.state.showArrows);
+    const curIdx = order.indexOf(curMode);
     const nextMode = order[(curIdx + 1) % order.length];
     this.state.arrowMode = nextMode;
     this.state.showArrows = nextMode === "all";
@@ -717,12 +842,14 @@ class AppStore {
     return nextMode;
   }
 
-  /** 设置三态引导线模式 */
+  /** 设置三态引导线模式（兼容旧 "auto" 自动迁为 "selected"） */
   setArrowMode(mode) {
-    if (!["auto", "all", "none"].includes(mode)) return;
-    if (this.state.arrowMode === mode) return;
-    this.state.arrowMode = mode;
-    this.state.showArrows = mode === "all";
+    const nextMode = normalizeArrowMode(mode, this.state.showArrows);
+    if (this.state.arrowMode === nextMode && this.state.showArrows === (nextMode === "all")) {
+      return;
+    }
+    this.state.arrowMode = nextMode;
+    this.state.showArrows = nextMode === "all";
     this.notify("arrows");
   }
 
@@ -925,7 +1052,7 @@ class AppStore {
     if (index < 0 || index >= this.state.pages.length) return false;
     this._flushActivePageFromState();
     const [removed] = this.state.pages.splice(index, 1);
-    this._revokePageBlobUrl(removed);
+    this._revokePageBlobUrl(removed, { includeHistory: true });
 
     if (this.state.pages.length === 0) {
       this.state.activePageIndex = -1;
@@ -947,11 +1074,21 @@ class AppStore {
     return true;
   }
 
-  /** 后台压缩完成后静默回填页面持久化的 imageDataUrl */
-  updatePageImageDataUrl(pageId, dataUrl) {
+  /** 后台压缩完成后静默回填页面持久化的 imageDataUrl（同步补齐同 URL 历史快照） */
+  updatePageImageDataUrl(pageId, dataUrl, forImageUrl = null) {
     const found = this.findPageById(pageId);
     if (!found || !dataUrl) return;
-    found.page.imageDataUrl = dataUrl;
+    const { page } = found;
+    if (!forImageUrl || page.imageUrl === forImageUrl) {
+      page.imageDataUrl = dataUrl;
+    }
+    if (Array.isArray(page.history)) {
+      for (const snap of page.history) {
+        if (snap?.imageMeta && (!forImageUrl || snap.imageMeta.imageUrl === forImageUrl)) {
+          snap.imageMeta.imageDataUrl = dataUrl;
+        }
+      }
+    }
     this.notify("persist-only");
   }
 
@@ -962,19 +1099,15 @@ class AppStore {
     }
     // 释放旧页面持有的全部 blob URL
     for (const oldPage of this.state.pages) {
-      this._revokePageBlobUrl(oldPage);
+      this._revokePageBlobUrl(oldPage, { includeHistory: true });
     }
 
     if (notebookData.fontPreset && FONT_PRESETS[notebookData.fontPreset]) {
       this.state.fontPreset = notebookData.fontPreset;
     }
-    if (["auto", "all", "none"].includes(notebookData.arrowMode)) {
-      this.state.arrowMode = notebookData.arrowMode;
-      this.state.showArrows = notebookData.arrowMode === "all";
-    } else {
-      this.state.showArrows = Boolean(notebookData.showArrows);
-      this.state.arrowMode = this.state.showArrows ? "all" : "auto";
-    }
+    const normalizedArrow = normalizeArrowMode(notebookData.arrowMode, notebookData.showArrows);
+    this.state.arrowMode = normalizedArrow;
+    this.state.showArrows = normalizedArrow === "all";
     if (notebookData.usageStats && typeof notebookData.usageStats === "object") {
       this.state.usageStats = {
         calls: Math.max(0, Number(notebookData.usageStats.calls) || 0),
@@ -1030,7 +1163,7 @@ class AppStore {
       activePageIndex: this.state.activePageIndex,
       fontPreset: this.state.fontPreset,
       showArrows: Boolean(this.state.showArrows),
-      arrowMode: this.state.arrowMode || "auto",
+      arrowMode: normalizeArrowMode(this.state.arrowMode, this.state.showArrows),
       usageStats: { ...this.state.usageStats },
       pages: serializablePages,
     };
@@ -1039,7 +1172,7 @@ class AppStore {
   /** 清空整本笔记，释放所有资源回到空态 */
   clearNotebook() {
     for (const oldPage of this.state.pages) {
-      this._revokePageBlobUrl(oldPage);
+      this._revokePageBlobUrl(oldPage, { includeHistory: true });
     }
     this.state.pages = [];
     this.state.activePageIndex = -1;
@@ -1074,9 +1207,9 @@ class AppStore {
 
   /**
    * 填充后端分析返回的元数据与初始批注
-   * 支持指定 targetPageId，确保在分析期间切换页面时结果精准落回原请求页，绝不串页！
+   * 支持 targetPageId 防串页；支持 preserveHistory=true 与裁剪/旋转合并为单步历史，1 键直退原图+原批注！
    */
-  applyAnalysisResult(payload, targetPageId = null) {
+  applyAnalysisResult(payload, targetPageId = null, { preserveHistory = false } = {}) {
     if (payload?.categories) {
       this.setHealthInfo({
         connected: true,
@@ -1110,13 +1243,27 @@ class AppStore {
     }
     targetPage.lastRunMode = payload?.mode || this.state.mode;
     targetPage.lastRunModel = String(payload?.model || "");
-    targetPage.history = [
-      {
+    const nextMeta = buildImageMetaFromPage(targetPage);
+
+    if (preserveHistory && Array.isArray(targetPage.history) && targetPage.history.length > 0) {
+      // 合并到裁剪/旋转刚刚创建的最新历史步中，实现 1 步撤回退回原图+原批注
+      const idx = clamp(targetPage.historyIndex, 0, targetPage.history.length - 1);
+      targetPage.history[idx] = {
         annotations: deepClone(list),
         freehandStrokes: deepClone(targetPage.freehandStrokes),
-      },
-    ];
-    targetPage.historyIndex = 0;
+        imageMeta: nextMeta,
+      };
+      targetPage.historyIndex = idx;
+    } else {
+      targetPage.history = [
+        {
+          annotations: deepClone(list),
+          freehandStrokes: deepClone(targetPage.freehandStrokes),
+          imageMeta: nextMeta,
+        },
+      ];
+      targetPage.historyIndex = 0;
+    }
 
     // 仅当目标页仍是当前激活页时才更新当前画布镜像
     const isCurrentActive = this.getActivePage()?.id === targetPage.id;
@@ -1131,13 +1278,15 @@ class AppStore {
     }
   }
 
-  // ==================== 当前页独立快照撤销/重做栈 ====================
+  // ==================== 当前页独立快照撤销/重做栈（含裁剪/旋转图片恢复） ====================
 
   resetHistory(annotationsSnapshot, freehandSnapshot = []) {
+    const page = this.getActivePage();
     this.history = [
       {
         annotations: deepClone(annotationsSnapshot),
         freehandStrokes: deepClone(freehandSnapshot),
+        imageMeta: page ? buildImageMetaFromPage(page) : null,
       },
     ];
     this.historyIndex = 0;
@@ -1145,10 +1294,13 @@ class AppStore {
   }
 
   commitSnapshot() {
-    if (!this.getActivePage()) return;
+    const page = this.getActivePage();
+    if (!page) return;
+    this._flushActivePageFromState();
     const snap = {
       annotations: deepClone(this.state.annotations),
       freehandStrokes: deepClone(this.state.freehandStrokes),
+      imageMeta: buildImageMetaFromPage(page),
     };
     if (this.historyIndex < this.history.length - 1) {
       this.history = this.history.slice(0, this.historyIndex + 1);
@@ -1181,28 +1333,65 @@ class AppStore {
     }
   }
 
+  /** 应用历史快照（若 imageMeta 发生变化则一并还原裁剪/旋转前的原图或新图） */
+  _applyHistorySnapshot(snap) {
+    const page = this.getActivePage();
+    let imageChanged = false;
+    if (page && snap?.imageMeta) {
+      const m = snap.imageMeta;
+      const nextUrl = m.imageUrl || m.imageDataUrl || "";
+      const curUrl = page.imageUrl || page.imageDataUrl || "";
+      if (
+        (nextUrl && nextUrl !== curUrl) ||
+        (m.imageWidth && m.imageWidth !== page.imageWidth) ||
+        (m.imageHeight && m.imageHeight !== page.imageHeight)
+      ) {
+        imageChanged = true;
+        page.imageUrl = nextUrl || page.imageUrl;
+        page.imageDataUrl = m.imageDataUrl || "";
+        page.imageId = m.imageId || "";
+        page.imageWidth = Math.max(100, Number(m.imageWidth) || page.imageWidth);
+        page.imageHeight = Math.max(100, Number(m.imageHeight) || page.imageHeight);
+        if (m.pageSummary !== undefined) {
+          page.pageSummary = String(m.pageSummary || "");
+        }
+        const displayUrl = page.imageUrl || page.imageDataUrl;
+        this.state.image = {
+          image_id: page.imageId,
+          width: page.imageWidth,
+          height: page.imageHeight,
+          grid_rows: page.gridRows,
+          grid_cols: page.gridCols,
+          objectUrl: displayUrl,
+          fileName: page.filename,
+        };
+        this.state.imageUrl = displayUrl;
+        this.state.imageId = page.imageId;
+        this.state.imageWidth = page.imageWidth;
+        this.state.imageHeight = page.imageHeight;
+      }
+    }
+
+    this.state.annotations = deepClone(snap.annotations || []);
+    this.state.freehandStrokes = deepClone(snap.freehandStrokes || []);
+    this._pruneSelection();
+    this._flushActivePageFromState();
+    this.notify(imageChanged ? "history-image" : "history");
+    return { ok: true, imageChanged };
+  }
+
   undo() {
     if (!this.canUndo()) return false;
     this.historyIndex -= 1;
     const snap = this.history[this.historyIndex];
-    this.state.annotations = deepClone(snap.annotations);
-    this.state.freehandStrokes = deepClone(snap.freehandStrokes || []);
-    this._pruneSelection();
-    this._flushActivePageFromState();
-    this.notify("history");
-    return true;
+    return this._applyHistorySnapshot(snap);
   }
 
   redo() {
     if (!this.canRedo()) return false;
     this.historyIndex += 1;
     const snap = this.history[this.historyIndex];
-    this.state.annotations = deepClone(snap.annotations);
-    this.state.freehandStrokes = deepClone(snap.freehandStrokes || []);
-    this._pruneSelection();
-    this._flushActivePageFromState();
-    this.notify("history");
-    return true;
+    return this._applyHistorySnapshot(snap);
   }
 
   // ==================== 单页批注与自由笔迹增删改 ====================

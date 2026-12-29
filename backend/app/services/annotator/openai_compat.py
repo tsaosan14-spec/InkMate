@@ -154,7 +154,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
         if not image_bytes:
             raise ValueError("OpenAI 兼容视觉批注需要提供原始笔记图片数据（image_bytes）。")
 
-        image_b64 = prepare_full_image_base64(image_bytes, max_side=896, quality=78)
+        image_b64 = prepare_full_image_base64(image_bytes, max_side=1440, quality=88)
         prompt = build_vision_prompt(
             analysis.paper_bounds,
             subject=subject,
@@ -190,6 +190,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
             crop_box=None,
             max_items=6,
             id_prefix="ann",
+            image_bytes=image_bytes,
         )
         if not draft_items:
             raise RuntimeError("OpenAI 兼容模型未返回有效纸面批注条目，请重试。")
@@ -218,7 +219,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
             raise ValueError("OpenAI 兼容局部精批需要提供原始笔记图片数据（image_bytes）。")
 
         norm_crop = normalize_crop_box(crop_box)
-        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=896, quality=80)
+        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=1440, quality=90)
         prompt = build_region_vision_prompt(
             subject=subject,
             style=style,
@@ -252,6 +253,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
             crop_box=norm_crop,
             max_items=3,
             id_prefix="reg",
+            image_bytes=image_bytes,
         )
         if not draft_items:
             raise RuntimeError("OpenAI 兼容模型未在选区内识别出有效批注，请重试。")

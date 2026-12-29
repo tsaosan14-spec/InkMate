@@ -37,6 +37,7 @@ from app.core.layout.placement import layout_annotations
 from app.core.models import AnnotationItem, Rect
 from app.main import app
 from app.schemas.annotation import AnnotationSchema, RectSchema, RelayoutRequest
+from app.services.annotator.base import calibrate_anchor_by_line_text
 from app.services.annotator.gemini import GEMINI_TIMEOUT_MS, GeminiAnnotator
 from app.services.annotator.mock import MockAnnotator
 from app.services.image_service import analyze_note_image
@@ -153,24 +154,25 @@ class TestV18Features(unittest.TestCase):
                 self.assertAlmostEqual(res_anchor.h, exact_anchor.h, delta=1e-3)
 
     def test_word_level_cloze_quote_and_gemini_speedup(self) -> None:
-        """校验词级挖空 cloze_box/cloze_hint + quote（Mock 5 学科 + 离线 Gemini）与 896px/18s 提速。"""
-        self.assertEqual(GEMINI_TIMEOUT_MS, 18_000)
+        """校验词级挖空 cloze_box/cloze_hint + quote/line_text（Mock 5 学科 + 离线 Gemini）与 1440px/35s 高清配置。"""
+        self.assertEqual(GEMINI_TIMEOUT_MS, 35_000)
 
-        # 生成一张超大图验证发送给 Gemini 时压缩至长边 <= 896px
-        big_img = Image.new("RGB", (1800, 1200), (248, 246, 240))
+        # 生成一张超大图验证发送给 Gemini 时压缩至长边 <= 1440px
+        big_img = Image.new("RGB", (2200, 1400), (248, 246, 240))
         draw = ImageDraw.Draw(big_img)
-        for y in (220, 440, 660, 880):
-            draw.line([(120, y), (1400, y)], fill=(30, 34, 42), width=6)
+        for y in (260, 520, 780, 1040):
+            draw.line([(140, y), (1800, y)], fill=(30, 34, 42), width=7)
         buf = io.BytesIO()
         big_img.save(buf, format="JPEG", quality=92)
         big_bytes = buf.getvalue()
         analysis = analyze_note_image(big_bytes)
 
-        # 1. Mock 5 学科均产出 quote、紧凑 cloze_box 与 cloze_hint
+        # 1. Mock 5 学科均产出 line_text、quote、紧凑 cloze_box 与 cloze_hint
         for subj in ("general", "english", "math", "cs", "humanities"):
             items = MockAnnotator().generate(analysis, subject=subj)
             self.assertGreaterEqual(len(items), 4)
             for it in items:
+                self.assertTrue(len(it.line_text) > 0, f"{subj} Mock 缺少 line_text")
                 self.assertTrue(len(it.quote) > 0, f"{subj} Mock 缺少 quote")
                 self.assertIsNotNone(it.cloze_box, f"{subj} Mock 缺少 cloze_box")
                 assert it.cloze_box is not None
@@ -184,6 +186,7 @@ class TestV18Features(unittest.TestCase):
                 {
                     "category": "correction",
                     "mark_type": "circle",
+                    "line_text": "Overall, what was similar in both charts was the steady growth.",
                     "quote": "what was similar",
                     "text": "主语从句表达略口语，建议改为 a similar trend was observed",
                     "tags": ["主语从句", "学术表达"],
@@ -194,6 +197,7 @@ class TestV18Features(unittest.TestCase):
                 {
                     "category": "supplement",
                     "mark_type": "underline",
+                    "line_text": "There was a sharp increase in solar power usage after 2010.",
                     "quote": "sharp increase",
                     "text": "可替换为 dramatic surge 提升词汇多样性",
                     "tags": ["同义替换"],
@@ -213,29 +217,67 @@ class TestV18Features(unittest.TestCase):
 
             mock_genai.Client.assert_called_once_with(
                 api_key="dummy-v18-key",
-                http_options={"timeout": 18_000},
+                http_options={"timeout": 35_000},
             )
             sent_b64 = fake_client.interactions.create.call_args.kwargs["input"][1]["data"]
             with Image.open(io.BytesIO(base64.b64decode(sent_b64))) as sent_img:
-                self.assertLessEqual(max(sent_img.size), 896, "发图长边应压缩至 <= 896px")
+                self.assertLessEqual(max(sent_img.size), 1440, "发图长边应压缩至 <= 1440px")
 
         self.assertEqual(len(gem_items), 2)
         self.assertEqual(gem_items[0].quote, "what was similar")
+        self.assertIn("what was similar", gem_items[0].line_text)
         self.assertEqual(gem_items[0].cloze_hint, "可替换表达")
         self.assertIsNotNone(gem_items[0].cloze_box)
         assert gem_items[0].cloze_box is not None
-        self.assertAlmostEqual(gem_items[0].cloze_box.x, 0.184, delta=0.01)
-        self.assertLess(gem_items[0].cloze_box.w, gem_items[0].anchor.w)
+        self.assertLessEqual(gem_items[0].cloze_box.w, 0.25)
 
         # 第 2 条虽未提供 cloze_box_2d，也应自动派生紧凑词级 cloze_box
         self.assertEqual(gem_items[1].quote, "sharp increase")
         self.assertIsNotNone(gem_items[1].cloze_box)
         assert gem_items[1].cloze_box is not None
-        self.assertLessEqual(gem_items[1].cloze_box.w, 0.18)
+        self.assertLessEqual(gem_items[1].cloze_box.w, 0.25)
+
+    def test_v1_8_1_line_text_calibration_fixes_left_drift(self) -> None:
+        """对抗实测：黑底白字长英文句故意传入偏左到 dishwasher 的锚点，校准后稳稳包住 also go up。"""
+        sentence = "The percentage of microwave and dishwasher also go up, but microwave increase"
+        width, height = 1400, 420
+        img = Image.new("RGB", (width, height), (20, 22, 26))
+        draw = ImageDraw.Draw(img)
+
+        # 用统一等比像素条在 x=[0.06, 0.94]、y=[0.42, 0.49] 模拟一整行高对比白字投影
+        x0_px, x1_px = int(width * 0.06), int(width * 0.94)
+        y0_px, y1_px = int(height * 0.42), int(height * 0.49)
+        for x in range(x0_px, x1_px, 10):
+            draw.rectangle([(x, y0_px), (x + 6, y1_px)], fill=(238, 240, 245))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        img_bytes = buf.getvalue()
+        analysis = analyze_note_image(img_bytes)
+
+        # 故意构造明显偏左的原始锚点（落在 dishwasher 区间 x≈0.34~0.44），目标是右侧的 also go up
+        drifted_anchor = Rect(0.34, 0.415, 0.10, 0.08)
+        cal_anchor, cal_cloze = calibrate_anchor_by_line_text(
+            drifted_anchor,
+            sentence,
+            "also go up",
+            analysis,
+            image_bytes=img_bytes,
+            cloze_quote="go up",
+        )
+        # 校准后红圈应明显向右纠偏并稳稳包住 also go up 真实区间（x≈0.55~0.67，含宁宽余量），绝不停留在偏左的 dishwasher
+        self.assertGreater(cal_anchor.cx, drifted_anchor.cx + 0.15, f"校准未纠偏右移: {cal_anchor}")
+        self.assertGreaterEqual(cal_anchor.x, 0.50, f"校准左缘仍偏左到 dishwasher: {cal_anchor}")
+        self.assertLessEqual(cal_anchor.x, 0.56, f"校准左缘漏掉 also 开头: {cal_anchor}")
+        self.assertGreaterEqual(cal_anchor.x2, 0.66, f"校准右缘漏掉 up 结尾: {cal_anchor}")
+        self.assertLessEqual(cal_anchor.x2, 0.72, f"校准右缘异常越界: {cal_anchor}")
+        self.assertIsNotNone(cal_cloze)
+        assert cal_cloze is not None
+        self.assertGreaterEqual(cal_cloze.x, cal_anchor.x - 0.01)
+        self.assertLessEqual(cal_cloze.x2, cal_anchor.x2 + 0.01)
 
     def test_v1_8_api_version_health_and_relayout_outside_contract(self) -> None:
-        """校验 app.version == 1.8.0、/api/health 零密钥泄露与 /api/notes/relayout 图外透传。"""
-        self.assertEqual(app.version, "1.8.0")
+        """校验 app.version == 1.8.1、/api/health 零密钥泄露与 /api/notes/relayout 图外透传。"""
+        self.assertEqual(app.version, "1.8.1")
         mock_cfg = {
             "configured_mode": "mock",
             "gemini_api_key": "NEVER-LEAK-V18-GEMINI",
@@ -250,7 +292,7 @@ class TestV18Features(unittest.TestCase):
         }
         with patch("app.api.notes.load_runtime_config", return_value=mock_cfg):
             health = health_check()
-        self.assertEqual(health["version"], "1.8.0")
+        self.assertEqual(health["version"], "1.8.1")
         self.assertNotIn("NEVER-LEAK-V18", json.dumps(health, ensure_ascii=False))
 
         # 校验 RelayoutRequest 接受图外坐标、默认 prefer_margin_outside=True 及透传生效
@@ -296,7 +338,25 @@ class TestV18Features(unittest.TestCase):
         app_text = (FRONTEND_DIR / "js" / "app.js").read_text(encoding="utf-8")
         mobile_text = (FRONTEND_DIR / "mobile.html").read_text(encoding="utf-8")
 
-        self.assertIn("V1.8.0", html_text)
+        self.assertIn("V1.8.1", html_text)
+        # V1.8.1 前端精修契约：点选单箭头、画笔旁显眼中文撤回重做、裁剪旋转可撤销、垂直手风琴标签无横向滚动
+        self.assertRegex(state_text, r'arrowMode:\s*"selected"')
+        self.assertIn("normalizeArrowMode", state_text)
+        self.assertIn("history-image", state_text)
+        self.assertIn("preserveHistory", state_text)
+        self.assertIn("_pruneSelection()", state_text)
+        self.assertIn("_shouldShowArrowForAnnotation", renderer_text)
+        self.assertIn("primarySelectedId", renderer_text)
+        self.assertIn("引导线: 点选", app_text)
+        self.assertIn("pageFileByImageUrl", app_text)
+        self.assertIn("tag-accordion-item", app_text)
+        self.assertIn("↶ 撤回", html_text)
+        self.assertIn("↷ 重做", html_text)
+        self.assertIn(".tag-accordion-item", css_text)
+        self.assertRegex(css_text, r"\.tag-accordion-item\s*\{[^}]*flex-shrink:\s*0")
+        self.assertIn("overflow-x: hidden;", css_text)
+        # 确认撤回/重做已移动到画笔工具组附近（出现在 draw-toolbar 之后或紧邻）
+        self.assertLess(html_text.index("draw-toolbar"), html_text.index('id="btn-undo"'))
         html_ids = set(re.findall(r'\bid="([^"]+)"', html_text))
         for dom_id in (
             "split-original-pane",

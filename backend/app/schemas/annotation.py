@@ -64,11 +64,12 @@ class AnnotationSchema(BaseModel):
     tags: list[str] = Field(default_factory=list, description="考点知识标签列表")
     mastery: str = Field(default="new", description="掌握度状态：new / fuzzy / mastered")
     quote: str = Field(default="", description="原图被批注的精确短词或词组")
+    line_text: str = Field(default="", description="批注目标所在的整行完整原文（用于行内精准定位校准）")
     cloze_box: RectSchema | None = Field(default=None, description="词级精准挖空区域")
     cloze_hint: str = Field(default="", description="挖空遮罩简短提示（≤8 字）")
 
     def to_domain(self) -> AnnotationItem:
-        """转换为核心领域层的 AnnotationItem 对象（向后兼容 tags、mastery、quote 与词级挖空字段）。"""
+        """转换为核心领域层的 AnnotationItem 对象（向后兼容 tags、mastery、quote、line_text 与词级挖空字段）。"""
         kwargs: dict[str, Any] = {
             "id": self.id,
             "category": self.category,
@@ -91,6 +92,8 @@ class AnnotationSchema(BaseModel):
             kwargs["mastery"] = raw_mastery if raw_mastery in {"new", "fuzzy", "mastered"} else "new"
         if "quote" in item_field_names:
             kwargs["quote"] = str(self.quote or "").strip()
+        if "line_text" in item_field_names:
+            kwargs["line_text"] = str(self.line_text or "").strip()
         if "cloze_box" in item_field_names:
             kwargs["cloze_box"] = self.cloze_box.to_domain() if self.cloze_box is not None else None
         if "cloze_hint" in item_field_names:

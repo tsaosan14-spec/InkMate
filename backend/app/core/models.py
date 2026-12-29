@@ -134,7 +134,7 @@ def _clean_mastery_for_model(raw_mastery: Any) -> str:
 
 @dataclass
 class AnnotationItem:
-    """单条四色批注完整数据结构（V1.8.0 支持原文 quote 与词级精准挖空 cloze_box/cloze_hint）。"""
+    """单条四色批注完整数据结构（V1.8.1 支持整行原文 line_text、原文 quote 与词级挖空）。"""
 
     id: str
     category: str  # correction / supplement / encouragement / inspiration
@@ -150,6 +150,7 @@ class AnnotationItem:
     source: str = "mock"
     tags: list[str] = field(default_factory=list)
     mastery: str = "new"  # new / fuzzy / mastered
+    line_text: str = ""
     quote: str = ""
     cloze_box: Rect | None = None
     cloze_hint: str = ""
@@ -170,6 +171,7 @@ class AnnotationItem:
             "source": self.source,
             "tags": list(self.tags),
             "mastery": _clean_mastery_for_model(self.mastery),
+            "line_text": str(self.line_text or ""),
             "quote": str(self.quote or ""),
             "cloze_box": self.cloze_box.to_dict() if self.cloze_box else None,
             "cloze_hint": str(self.cloze_hint or ""),
@@ -194,6 +196,7 @@ class AnnotationItem:
             source=str(data.get("source", "mock")),
             tags=_clean_tags_for_model(data.get("tags")),
             mastery=_clean_mastery_for_model(data.get("mastery")),
+            line_text=str(data.get("line_text", "") or "").strip(),
             quote=str(data.get("quote", "") or "").strip(),
             cloze_box=cloze_rect,
             cloze_hint=str(data.get("cloze_hint", "") or "").strip(),

@@ -23,6 +23,7 @@ import {
   clamp,
   getFontFamilyByPreset,
   isAnnotationOutsideImage,
+  normalizeArrowMode,
 } from "./state.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -816,7 +817,7 @@ export class AnnotationRenderer {
     this.height = 1000;
     this.fontFamily = HANDWRITING_FONT_FAMILY;
     this.showArrows = false;
-    this.arrowMode = "auto"; // V1.8.0 智能引导线：auto（图外自动显示/图内自动隐藏）| all | none
+    this.arrowMode = "selected"; // V1.8.1 默认仅点选某条批注时显示该条 1 条箭头（selected | all | none）
     this.clozeMode = false; // V3.0 挖空遮罩自测模式
     this.revealedClozeSet = new Set();
     this.activeTool = "select"; // select | region | crop | pen | highlighter | eraser
@@ -826,6 +827,7 @@ export class AnnotationRenderer {
     this.isPanning = false;
     this.lastState = null;
     this.selectedIds = new Set(); // V1.5.0 当前选中 ID 集合（兼容单选与多选）
+    this.primarySelectedId = null; // V1.8.1 当前主选中批注 ID（selected 模式下仅此条显示引导线）
     this.editingInlineId = null; // V1.5.0 原地改字防重影标记
 
     // 单一互斥交互状态机（同时仅存在一种活跃操作）
@@ -967,11 +969,13 @@ export class AnnotationRenderer {
     layers._overlay.appendChild(g);
   }
 
-  /** V1.8.0 按三态 arrowMode 判断单条批注是否显示曲线引导线 */
-  _shouldShowArrowForBox(box) {
-    if (this.arrowMode === "all" || this.showArrows) return true;
-    if (this.arrowMode === "none") return false;
-    return isAnnotationOutsideImage(box);
+  /** V1.8.1 按三态 arrowMode 判断单条批注是否显示曲线引导线（默认 selected 一次仅显示选中那 1 条） */
+  _shouldShowArrowForAnnotation(annOrId) {
+    const mode = normalizeArrowMode(this.arrowMode, this.showArrows);
+    if (mode === "none") return false;
+    if (mode === "all") return true;
+    const annId = typeof annOrId === "string" ? annOrId : annOrId?.id;
+    return Boolean(annId && this.primarySelectedId && annId === this.primarySelectedId);
   }
 
   /** V1.5.0 计算单条拖动时的磁吸对齐位置并渲染纤细青灰虚线参考线（Alt 键可临时跳过） */
@@ -1186,11 +1190,8 @@ export class AnnotationRenderer {
     this.height = state.image.height || 1000;
     this.fontFamily = getFontFamilyByPreset(state.fontPreset);
     this.showArrows = Boolean(state.showArrows);
-    this.arrowMode = ["auto", "all", "none"].includes(state.arrowMode)
-      ? state.arrowMode
-      : this.showArrows
-        ? "all"
-        : "auto";
+    this.arrowMode = normalizeArrowMode(state.arrowMode, this.showArrows);
+    this.primarySelectedId = state.selectedId || null;
     this.clozeMode = Boolean(state.clozeMode);
     this.revealedClozeSet = new Set(state.revealedClozeIds || []);
     this.syncToolState(state);
@@ -1358,10 +1359,10 @@ export class AnnotationRenderer {
   }
 
   /**
-   * 仅更新单选或多选态高亮，不重建 SVG DOM 节点
-   * 兼容传入单个 selectedId 字符串或 selectedIds 数组
+   * 仅更新单选或多选态高亮，不重建 SVG DOM 节点；
+   * V1.8.1 在默认 "selected" 点选单箭头模式下，同步立即刷新全部批注的引导线显隐（一次只亮 1 条，取消选中 0 条！）
    */
-  updateSelection(selectedIdsOrId) {
+  updateSelection(selectedIdsOrId, primarySelectedId = undefined) {
     const selList = Array.isArray(selectedIdsOrId)
       ? selectedIdsOrId.filter(Boolean)
       : selectedIdsOrId
@@ -1369,9 +1370,17 @@ export class AnnotationRenderer {
         : [];
     const selSet = new Set(selList);
     this.selectedIds = selSet;
+    this.primarySelectedId =
+      primarySelectedId !== undefined
+        ? primarySelectedId || null
+        : selList.length > 0
+          ? selList[selList.length - 1]
+          : null;
     const isMulti = selSet.size >= 2;
 
     const scale = getRenderScale(this.width, this.height);
+    const annById = new Map((this.lastState?.annotations || []).map((a) => [a.id, a]));
+    const mode = normalizeArrowMode(this.arrowMode, this.showArrows);
     const items = this.svg.querySelectorAll(".annotation-item");
     for (const itemEl of items) {
       const id = itemEl.getAttribute("data-id");
@@ -1379,17 +1388,33 @@ export class AnnotationRenderer {
       itemEl.classList.toggle("is-selected", isSelected);
       itemEl.classList.toggle("is-multi-selected", isSelected && isMulti);
       const bgRect = itemEl.querySelector(".annotation-box-bg");
-      if (!bgRect) continue;
-      if (isSelected) {
-        const color = itemEl.getAttribute("data-color") || "#3D5A58";
-        bgRect.setAttribute("stroke", color);
-        bgRect.setAttribute("stroke-width", Math.max(1.5, 1.7 * scale).toFixed(2));
-        bgRect.setAttribute("stroke-dasharray", `${(6 * scale).toFixed(1)} ${(4 * scale).toFixed(1)}`);
-      } else {
-        // 未选中时彻底恢复透明无框状态
-        bgRect.removeAttribute("stroke");
-        bgRect.removeAttribute("stroke-width");
-        bgRect.removeAttribute("stroke-dasharray");
+      if (bgRect) {
+        if (isSelected) {
+          const color = itemEl.getAttribute("data-color") || "#3D5A58";
+          bgRect.setAttribute("stroke", color);
+          bgRect.setAttribute("stroke-width", Math.max(1.5, 1.7 * scale).toFixed(2));
+          bgRect.setAttribute("stroke-dasharray", `${(6 * scale).toFixed(1)} ${(4 * scale).toFixed(1)}`);
+        } else {
+          // 未选中时彻底恢复透明无框状态
+          bgRect.removeAttribute("stroke");
+          bgRect.removeAttribute("stroke-width");
+          bgRect.removeAttribute("stroke-dasharray");
+        }
+      }
+
+      // 关键联动：selected 模式下点选或取消选中时，立即同步刷新各条批注引导线，绝不残留旧箭头
+      if (mode === "selected" && id && annById.has(id)) {
+        const strokesGroup = itemEl.querySelector(".annotation-strokes");
+        const ann = annById.get(id);
+        if (strokesGroup && ann) {
+          this._populateStrokesGroup(
+            strokesGroup,
+            ann.strokes,
+            ann.color,
+            scale,
+            this._shouldShowArrowForAnnotation(ann)
+          );
+        }
       }
     }
   }
@@ -1543,7 +1568,7 @@ export class AnnotationRenderer {
       ann.strokes,
       ann.color,
       scale,
-      this._shouldShowArrowForBox(ann.box)
+      this._shouldShowArrowForAnnotation(ann)
     );
     group.appendChild(strokesGroup);
 
@@ -2239,7 +2264,7 @@ export class AnnotationRenderer {
         nextStrokes,
         ds.annSnapshot.color,
         ds.scale,
-        this._shouldShowArrowForBox(ds.annSnapshot.box)
+        this._shouldShowArrowForAnnotation(ds.id)
       );
       return;
     }
@@ -2286,7 +2311,7 @@ export class AnnotationRenderer {
         nextStrokes,
         ds.annSnapshot.color,
         ds.scale,
-        this._shouldShowArrowForBox(ds.annSnapshot.box)
+        this._shouldShowArrowForAnnotation(ds.id)
       );
       return;
     }
@@ -2337,7 +2362,7 @@ export class AnnotationRenderer {
         nextStrokes,
         ds.annSnapshot.color,
         ds.scale,
-        this._shouldShowArrowForBox(nextBox)
+        this._shouldShowArrowForAnnotation(ds.id)
       );
       return;
     }
@@ -2383,14 +2408,14 @@ export class AnnotationRenderer {
             nextStrokes,
             item.annSnapshot.color,
             ds.scale,
-            this._shouldShowArrowForBox(nextBox)
+            this._shouldShowArrowForAnnotation(item.id)
           );
         }
       }
       return;
     }
 
-    // mode === "move-box"（允许自由拖入图内或拖出图外，并实时刷新智能引导线与对齐参考线）
+    // mode === "move-box"（允许自由拖入图内或拖出图外，并实时刷新点选单箭头与对齐参考线）
     const rawX = clamp(ds.originBox.x + deltaNormX, -0.55, 1.62);
     const rawY = clamp(ds.originBox.y + deltaNormY, -0.1, 1.08);
     const snapped = this._applySnapAndRenderGuides(ds, rawX, rawY, Boolean(evt.altKey));
@@ -2424,7 +2449,7 @@ export class AnnotationRenderer {
       nextStrokes,
       ds.annSnapshot.color,
       ds.scale,
-      this._shouldShowArrowForBox(nextBox)
+      this._shouldShowArrowForAnnotation(ds.id)
     );
   }
 

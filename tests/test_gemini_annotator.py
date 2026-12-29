@@ -61,9 +61,9 @@ class TestGeminiAnnotatorOffline(unittest.TestCase):
     """GeminiAnnotator 离线单元测试（全程 Mock，零联网）。"""
 
     def test_interactions_api_call_and_pipeline_integration(self) -> None:
-        """验证默认极速模型、18s 超时、896px EXIF 缩图、thinking_level、box_2d 转换、纸外过滤与默认图外排布。"""
+        """验证默认极速模型、35s 超时、1440px EXIF 缩图、medium 思考、box_2d 转换、纸外过滤与默认图外排布。"""
         self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite")
-        self.assertEqual(GEMINI_TIMEOUT_MS, 18_000)
+        self.assertEqual(GEMINI_TIMEOUT_MS, 35_000)
 
         img_bytes = _make_sample_jpeg_with_exif(2000, 1200)
         analysis = analyze_note_image(img_bytes)
@@ -115,10 +115,10 @@ class TestGeminiAnnotatorOffline(unittest.TestCase):
             annotator = GeminiAnnotator(api_key="dummy-offline-test-key")
             items = annotator.generate(analysis, image_bytes=img_bytes)
 
-            # 1. 断言 Client 携带 18s 超时且严格调用 interactions.create（未调用 generate_content）
+            # 1. 断言 Client 携带 35s 超时且严格调用 interactions.create（未调用 generate_content）
             mock_genai.Client.assert_called_once_with(
                 api_key="dummy-offline-test-key",
-                http_options={"timeout": 18_000},
+                http_options={"timeout": 35_000},
             )
             fake_client.interactions.create.assert_called_once()
             fake_client.models.generate_content.assert_not_called()
@@ -126,7 +126,7 @@ class TestGeminiAnnotatorOffline(unittest.TestCase):
             call_kwargs = fake_client.interactions.create.call_args.kwargs
             self.assertEqual(call_kwargs["model"], "gemini-3.5-flash-lite")
             self.assertIs(call_kwargs["store"], False)
-            self.assertEqual(call_kwargs["generation_config"], {"thinking_level": "minimal"})
+            self.assertEqual(call_kwargs["generation_config"], {"thinking_level": "medium"})
             self.assertEqual(
                 call_kwargs["response_format"],
                 {
@@ -136,7 +136,7 @@ class TestGeminiAnnotatorOffline(unittest.TestCase):
                 },
             )
 
-            # 2. 校验发送给 Gemini 的图片输入：已完成 EXIF 旋转（变为竖图）且长边 <= 896px
+            # 2. 校验发送给 Gemini 的图片输入：已完成 EXIF 旋转（变为竖图）且长边 <= 1440px
             inputs = call_kwargs["input"]
             self.assertEqual(len(inputs), 2)
             self.assertEqual(inputs[0]["type"], "text")
@@ -146,7 +146,7 @@ class TestGeminiAnnotatorOffline(unittest.TestCase):
             sent_bytes = base64.b64decode(inputs[1]["data"])
             with Image.open(io.BytesIO(sent_bytes)) as sent_img:
                 sw, sh = sent_img.size
-                self.assertLessEqual(max(sw, sh), 896, "发送给 Gemini 的图片长边应 <= 896px")
+                self.assertLessEqual(max(sw, sh), 1440, "发送给 Gemini 的图片长边应 <= 1440px")
                 self.assertGreater(sh, sw, "EXIF Orientation=6 校正后图片应转为竖图")
 
         # 3. 断言实例状态及纸面内 4 条四色批注
@@ -209,7 +209,7 @@ class TestGeminiAnnotatorOffline(unittest.TestCase):
         self.assertEqual(first_call["model"], "gemini-3.8-flash")
         self.assertNotIn("generation_config", first_call)
         self.assertEqual(second_call["model"], FAST_FALLBACK_MODEL)
-        self.assertEqual(second_call["generation_config"], {"thinking_level": "minimal"})
+        self.assertEqual(second_call["generation_config"], {"thinking_level": "medium"})
         self.assertEqual(annotator.last_used_model, FAST_FALLBACK_MODEL)
         self.assertTrue(annotator.fallback_used)
 

@@ -43,10 +43,10 @@ except ImportError:  # pragma: no cover - 未安装 SDK 时延迟到运行时提
 # 默认与超时自动降级使用的极速视觉模型
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FAST_FALLBACK_MODEL = "gemini-3.5-flash-lite"
-# 客户端请求超时（毫秒）：V1.8.0 收紧至 18 秒，避免慢响应长尾干等
-GEMINI_TIMEOUT_MS = 18_000
+# 客户端请求超时（毫秒）：V1.8.1 放宽至 35 秒保障高清发图 + 中度思考稳定完成
+GEMINI_TIMEOUT_MS = 35_000
 
-# Interactions API 结构化输出 JSON Schema（V1.8.0：先 quote 后 box_2d 精准对齐 + 词级 cloze_box_2d/cloze_hint）
+# Interactions API 结构化输出 JSON Schema（V1.8.1：先 line_text 再 quote 再 box_2d + 词级 cloze_quote/cloze_box_2d）
 GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -60,6 +60,9 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "line_text": {
+                        "type": "string",
+                    },
                     "quote": {
                         "type": "string",
                     },
@@ -68,6 +71,9 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
                         "items": {"type": "integer"},
                         "minItems": 4,
                         "maxItems": 4,
+                    },
+                    "cloze_quote": {
+                        "type": "string",
                     },
                     "cloze_box_2d": {
                         "type": "array",
@@ -95,7 +101,7 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
                         "maxItems": 3,
                     },
                 },
-                "required": ["category", "mark_type", "text", "box_2d"],
+                "required": ["line_text", "quote", "category", "mark_type", "text", "box_2d"],
             },
         },
     },
@@ -195,6 +201,7 @@ class GeminiAnnotator(BaseAnnotator):
             crop_box=None,
             max_items=6,
             id_prefix="ann",
+            image_bytes=image_bytes,
         )
         if not draft_items:
             raise RuntimeError("Gemini 返回结果中未解析出有效的纸面批注条目，请重试或切换模拟模式。")
@@ -224,7 +231,7 @@ class GeminiAnnotator(BaseAnnotator):
             raise ValueError("Gemini 局部精批需要提供原始笔记图片数据（image_bytes）。")
 
         norm_crop = normalize_crop_box(crop_box)
-        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=896, quality=80)
+        cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=1440, quality=90)
         prompt = build_region_vision_prompt(
             subject=subject,
             style=style,
@@ -253,6 +260,7 @@ class GeminiAnnotator(BaseAnnotator):
             crop_box=norm_crop,
             max_items=3,
             id_prefix="reg",
+            image_bytes=image_bytes,
         )
         if not draft_items:
             raise RuntimeError("Gemini 未在该框选区域识别出有效批注，请适当放大选区后重试。")
@@ -316,7 +324,7 @@ def _create_interaction(
     prompt: str,
     image_b64: str,
 ) -> Any:
-    """统一封装视觉结构化输出 Interactions API 调用，对 flash-lite 自动启用极速思考档位。"""
+    """统一封装视觉结构化输出 Interactions API 调用，对 flash-lite 启用 medium 中度思考保障精准定位。"""
     kwargs: dict[str, Any] = {
         "model": model,
         "store": False,
@@ -331,19 +339,19 @@ def _create_interaction(
         },
     }
     if "flash-lite" in model.lower():
-        kwargs["generation_config"] = {"thinking_level": "minimal"}
+        kwargs["generation_config"] = {"thinking_level": "medium"}
     return client.interactions.create(**kwargs)
 
 
 def _create_text_interaction(client: Any, model: str, prompt: str) -> Any:
-    """封装纯文本教学答疑 Interactions API 调用。"""
+    """封装纯文本教学答疑 Interactions API 调用（追问采用 low 思考档位兼顾流畅与准确）。"""
     kwargs: dict[str, Any] = {
         "model": model,
         "store": False,
         "input": [{"type": "text", "text": prompt}],
     }
     if "flash-lite" in model.lower():
-        kwargs["generation_config"] = {"thinking_level": "minimal"}
+        kwargs["generation_config"] = {"thinking_level": "low"}
     return client.interactions.create(**kwargs)
 
 
@@ -453,8 +461,8 @@ def _sanitize_custom_hint(custom_hint: str, max_len: int = MAX_CUSTOM_HINT_CHARS
 
 def _prepare_image_base64(
     image_bytes: bytes,
-    max_side: int = 896,
-    quality: int = 78,
+    max_side: int = 1440,
+    quality: int = 88,
 ) -> str:
     return prepare_full_image_base64(image_bytes, max_side=max_side, quality=quality)
 

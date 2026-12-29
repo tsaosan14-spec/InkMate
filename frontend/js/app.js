@@ -14,6 +14,7 @@ import {
   clamp,
   getFontFamilyByPreset,
   isAnnotationOutsideImage,
+  normalizeArrowMode,
   normalizeTags,
   store,
 } from "./state.js";
@@ -420,8 +421,9 @@ let nudgeCommitTimer = null;
 let nudgeDirty = false;
 let dragFileCounter = 0;
 
-// 按页 ID 缓存原图 File 对象（支持任意页一键「重新分析」；从 IndexedDB 恢复后自动用 DataURL 还原 File）
+// 按页 ID 与 imageUrl 缓存原图 File 对象（支持撤回裁剪/旋转后秒还原原图 File 继续重析或再裁剪）
 const pageFileMap = new Map();
+const pageFileByImageUrl = new Map();
 
 // IndexedDB 自动防抖持久化定时器
 let autoSaveTimer = null;
@@ -449,8 +451,7 @@ let isSplitCompareActive = false;
 let isSyncingSplitScroll = false;
 let globalSearchQuery = "";
 let activeTagFilter = ""; // V3.0 跨页考点标签筛选
-let isTagsExpanded = false; // V1.8.0 右侧分类标签栏默认单行折叠
-let hasShownOutsideArrowHint = false;
+const expandedTagCategories = new Set(); // V1.8.1 纯上下垂直手风琴已展开的颜色分类（默认全收起）
 let contextMenuTargetId = null;
 // V1.4.0 / V1.5.0 悬浮微工具条、迷你小地图、页卡拖拽排序与布局记忆状态
 const PAGE_DRAG_MIME = "application/x-inkmate-page-index";
@@ -827,6 +828,7 @@ async function refreshExportPreview() {
       quality: 0.88,
       fontPreset: store.state.fontPreset,
       showArrows,
+      arrowMode: showArrows ? "all" : "none",
       compareOriginal: false,
     });
     if (mySeq !== exportPreviewSeq) return;
@@ -862,7 +864,8 @@ function openExportPreviewModal() {
   commitPendingNudgeHistory();
   closeInlineEditor(true);
 
-  dom.chkExportArrows.checked = Boolean(store.state.showArrows);
+  dom.chkExportArrows.checked =
+    normalizeArrowMode(store.state.arrowMode, store.state.showArrows) === "all";
   dom.exportPreviewModal.classList.remove("hidden");
   refreshExportPreview();
 }
@@ -1431,13 +1434,18 @@ function readImageNaturalSize(objectUrl) {
   });
 }
 
-/** 将持久化的 dataUrl 转回 File（供刷新恢复后仍可直接「重新分析」） */
+/** 将持久化的 dataUrl 或历史 imageUrl 转回 File（支持刷新或撤回裁剪/旋转后继续重新分析） */
 async function resolveFileForPage(page) {
   if (!page) return null;
+  const src = page.imageUrl || page.imageDataUrl;
+  if (src && pageFileByImageUrl.has(src)) {
+    const cached = pageFileByImageUrl.get(src);
+    pageFileMap.set(page.id, cached);
+    return cached;
+  }
   if (pageFileMap.has(page.id)) {
     return pageFileMap.get(page.id);
   }
-  const src = page.imageUrl || page.imageDataUrl;
   if (!src) return null;
   try {
     const res = await fetch(src);
@@ -1446,6 +1454,7 @@ async function resolveFileForPage(page) {
       type: blob.type || "image/jpeg",
     });
     pageFileMap.set(page.id, file);
+    if (src) pageFileByImageUrl.set(src, file);
     return file;
   } catch {
     return null;
@@ -1468,7 +1477,7 @@ function getCurrentAnalyzeOptions() {
   return { mode, subject, style, customHint };
 }
 
-async function runAnalyzeRequest(file, targetPageId, batchInfo = null) {
+async function runAnalyzeRequest(file, targetPageId, batchInfo = null, { preserveHistory = false } = {}) {
   if (!file || !targetPageId) return;
 
   if (activeAnalyzeController) {
@@ -1509,7 +1518,7 @@ async function runAnalyzeRequest(file, targetPageId, batchInfo = null) {
         ? result.elapsed_ms
         : Date.now() - startMs;
     store.recordUsage(result.usage, elapsedMs);
-    store.applyAnalysisResult(result, targetPageId);
+    store.applyAnalysisResult(result, targetPageId, { preserveHistory });
 
     const count = result.annotations?.length || 0;
     const modeTitle = resolveModeDisplayTitle(result.mode);
@@ -1627,7 +1636,7 @@ function canvasToJpegFile(canvas, filename, quality = 0.92) {
   });
 }
 
-/** V2.2 当前页顺时针无损旋转 90° 并自动重新分析 */
+/** V2.2 / V1.8.1 当前页顺时针无损旋转 90° 并自动重新分析（完整接入撤销/重做栈，一键撤回直退原图！） */
 async function rotateCurrentPage90() {
   const page = store.getActivePage();
   if (!page || store.state.isLoading) return;
@@ -1637,6 +1646,12 @@ async function rotateCurrentPage90() {
   commitPendingTextHistory();
   commitPendingNudgeHistory();
   closeInlineEditor(false);
+
+  // 缓存修改前原图 File，撤回时秒还原
+  const prevFile = pageFileMap.get(page.id);
+  if (prevFile && src) {
+    pageFileByImageUrl.set(src, prevFile);
+  }
 
   try {
     const img = await loadImageFromSrc(src);
@@ -1655,26 +1670,31 @@ async function rotateCurrentPage90() {
 
     const newFile = await canvasToJpegFile(canvas, page.filename || "rotated_note.jpg", 0.92);
     const newObjectUrl = URL.createObjectURL(newFile);
-    store.replacePageImage(page.id, {
-      imageUrl: newObjectUrl,
-      imageDataUrl: "",
-      width: canvas.width,
-      height: canvas.height,
-    });
+    pageFileByImageUrl.set(newObjectUrl, newFile);
+    store.replacePageImage(
+      page.id,
+      {
+        imageUrl: newObjectUrl,
+        imageDataUrl: "",
+        width: canvas.width,
+        height: canvas.height,
+      },
+      { preserveHistory: true }
+    );
     pageFileMap.set(page.id, newFile);
 
     compressImageUrlToDataUrl(newObjectUrl, { maxSide: 2000, quality: 0.88 })
-      .then(({ dataUrl }) => store.updatePageImageDataUrl(page.id, dataUrl))
+      .then(({ dataUrl }) => store.updatePageImageDataUrl(page.id, dataUrl, newObjectUrl))
       .catch(() => {});
 
-    showToast("已顺时针旋转 90°，正在重新分析四色批注…", "info", 2800);
-    await runAnalyzeRequest(newFile, page.id);
+    showToast("已顺时针旋转 90°（可点「↶ 撤回」还原），正在重新分析…", "info", 2800);
+    await runAnalyzeRequest(newFile, page.id, null, { preserveHistory: true });
   } catch (err) {
     showToast(err.message || "旋转图片失败", "error");
   }
 }
 
-/** V2.2 手动裁去桌边杂物并自动重新分析 */
+/** V2.2 / V1.8.1 手动裁去桌边杂物并自动重新分析（完整接入撤销/重做栈，一键撤回直退裁剪前原图与批注！） */
 async function cropCurrentPageByRect(cropBox) {
   const page = store.getActivePage();
   if (!page || store.state.isLoading) return;
@@ -1684,6 +1704,11 @@ async function cropCurrentPageByRect(cropBox) {
   commitPendingTextHistory();
   commitPendingNudgeHistory();
   closeInlineEditor(false);
+
+  const prevFile = pageFileMap.get(page.id);
+  if (prevFile && src) {
+    pageFileByImageUrl.set(src, prevFile);
+  }
 
   try {
     const img = await loadImageFromSrc(src);
@@ -1705,20 +1730,25 @@ async function cropCurrentPageByRect(cropBox) {
 
     const newFile = await canvasToJpegFile(canvas, page.filename || "cropped_note.jpg", 0.92);
     const newObjectUrl = URL.createObjectURL(newFile);
-    store.replacePageImage(page.id, {
-      imageUrl: newObjectUrl,
-      imageDataUrl: "",
-      width: sw,
-      height: sh,
-    });
+    pageFileByImageUrl.set(newObjectUrl, newFile);
+    store.replacePageImage(
+      page.id,
+      {
+        imageUrl: newObjectUrl,
+        imageDataUrl: "",
+        width: sw,
+        height: sh,
+      },
+      { preserveHistory: true }
+    );
     pageFileMap.set(page.id, newFile);
 
     compressImageUrlToDataUrl(newObjectUrl, { maxSide: 2000, quality: 0.88 })
-      .then(({ dataUrl }) => store.updatePageImageDataUrl(page.id, dataUrl))
+      .then(({ dataUrl }) => store.updatePageImageDataUrl(page.id, dataUrl, newObjectUrl))
       .catch(() => {});
 
-    showToast("已裁去周边杂物，正在重新分析干净纸面…", "info", 2800);
-    await runAnalyzeRequest(newFile, page.id);
+    showToast("已裁去周边杂物（可点「↶ 撤回」还原原图），正在重新分析…", "info", 2800);
+    await runAnalyzeRequest(newFile, page.id, null, { preserveHistory: true });
   } catch (err) {
     showToast(err.message || "裁剪图片失败", "error");
   }
@@ -1758,10 +1788,11 @@ async function handleImageFiles(fileList) {
         { switchTo: true }
       );
       pageFileMap.set(page.id, file);
+      pageFileByImageUrl.set(objectUrl, file);
 
       compressImageUrlToDataUrl(objectUrl, { maxSide: 2000, quality: 0.88 })
         .then(({ dataUrl }) => {
-          store.updatePageImageDataUrl(page.id, dataUrl);
+          store.updatePageImageDataUrl(page.id, dataUrl, objectUrl);
         })
         .catch(() => {});
 
@@ -2537,14 +2568,14 @@ function syncToolbarState(state) {
 
   dom.btnClozeMode.classList.toggle("is-active", Boolean(state.clozeMode));
 
-  // V1.8.0 同步三态引导线按钮文案与高亮态（智能 / 全显 / 隐藏）
-  const arrowMode = state.arrowMode || (state.showArrows ? "all" : "auto");
-  const arrowLabels = { auto: "引导线: 智能", all: "引导线: 全显", none: "引导线: 隐藏" };
+  // V1.8.1 同步三态引导线按钮文案与高亮态（点选 / 全显 / 隐藏）
+  const arrowMode = normalizeArrowMode(state.arrowMode, state.showArrows);
+  const arrowLabels = { selected: "引导线: 点选", all: "引导线: 全显", none: "引导线: 隐藏" };
   const arrowSpan = dom.btnToggleArrows.querySelector("span");
   if (arrowSpan) {
-    arrowSpan.textContent = arrowLabels[arrowMode] || "引导线: 智能";
+    arrowSpan.textContent = arrowLabels[arrowMode] || "引导线: 点选";
   } else {
-    dom.btnToggleArrows.textContent = arrowLabels[arrowMode] || "引导线: 智能";
+    dom.btnToggleArrows.textContent = arrowLabels[arrowMode] || "引导线: 点选";
   }
   dom.btnToggleArrows.classList.toggle("is-active", arrowMode === "all");
 
@@ -2654,7 +2685,7 @@ function syncInspector(state) {
     syncFollowupControls();
   }
 
-  // V1.8.0 跨页考点标签栏：默认单行紧凑（绝不铺 9 行挤没列表），展开后按四色分类清晰展示
+  // V1.8.1 跨页考点标签：纯上下垂直折叠分类手风琴（默认全收起，点击某色分类在正下方自然换行展开，绝无横向滚动条）
   const allTags = store.getAllNotebookTags();
   if (activeTagFilter && !allTags.some((t) => t.tag === activeTagFilter)) {
     activeTagFilter = "";
@@ -2662,74 +2693,97 @@ function syncInspector(state) {
   if (allTags.length === 0) {
     dom.tagFilterWrap.classList.add("hidden");
     dom.tagFilterBar.replaceChildren();
-    dom.btnToggleTags.classList.add("hidden");
   } else {
     dom.tagFilterWrap.classList.remove("hidden");
-    dom.tagFilterBar.classList.toggle("is-compact", !isTagsExpanded);
-    dom.tagFilterBar.classList.toggle("is-expanded", isTagsExpanded);
+    const byCat = store.getAllNotebookTagsByCategory();
+    const nonEmptyCats = CATEGORY_ORDER.filter((cat) => (byCat[cat] || []).length > 0);
+    const allExpanded =
+      nonEmptyCats.length > 0 && nonEmptyCats.every((cat) => expandedTagCategories.has(cat));
+    dom.btnToggleTags.textContent = allExpanded ? "全部收起 ▴" : "全部展开 ▾";
 
-    const showToggle = allTags.length > 3 || isTagsExpanded;
-    dom.btnToggleTags.classList.toggle("hidden", !showToggle);
-    dom.btnToggleTags.textContent = isTagsExpanded
-      ? "收起标签 ▴"
-      : `按类展开 (${allTags.length}) ▾`;
-
-    const buildTagChip = (tag, count) => {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = `tag-filter-chip${activeTagFilter === tag ? " is-active" : ""}`;
-      chip.textContent = `#${tag} (${count})`;
-      chip.addEventListener("click", () => {
-        activeTagFilter = activeTagFilter === tag ? "" : tag;
-        syncInspector(store.state);
-      });
-      return chip;
-    };
+    // 若当前激活了某个 #标签 筛选，在工具栏显示一键「清除筛选」小按钮
+    const actionsWrap = dom.btnToggleTags.parentElement;
+    if (actionsWrap) {
+      let clearBtn = actionsWrap.querySelector(".tag-clear-chip");
+      if (activeTagFilter) {
+        if (!clearBtn) {
+          clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "tag-clear-chip";
+          clearBtn.addEventListener("click", () => {
+            activeTagFilter = "";
+            syncInspector(store.state);
+          });
+          actionsWrap.prepend(clearBtn);
+        }
+        clearBtn.textContent = `✕ #${activeTagFilter}`;
+        clearBtn.title = "清除当前标签筛选";
+      } else if (clearBtn) {
+        clearBtn.remove();
+      }
+    }
 
     const tagFrag = document.createDocumentFragment();
-    if (!isTagsExpanded) {
-      // 单行紧凑模式：优先展示当前选中标签 + 高频前 3 个精选标签
-      const compactList = [];
-      if (activeTagFilter) {
-        const activeEntry = allTags.find((t) => t.tag === activeTagFilter);
-        if (activeEntry) compactList.push(activeEntry);
-      }
-      for (const entry of allTags) {
-        if (compactList.some((c) => c.tag === entry.tag)) continue;
-        compactList.push(entry);
-        if (compactList.length >= 4) break;
-      }
-      for (const { tag, count } of compactList) {
-        tagFrag.appendChild(buildTagChip(tag, count));
-      }
-    } else {
-      // 展开模式：按红纠错 / 蓝补充 / 绿鼓励 / 紫启发四色分组展示
-      const byCat = store.getAllNotebookTagsByCategory();
-      for (const cat of CATEGORY_ORDER) {
-        const items = byCat[cat] || [];
-        if (items.length === 0) continue;
-        const catMeta = state.categories[cat];
-        const groupEl = document.createElement("div");
-        groupEl.className = "tag-cat-group";
+    for (const cat of nonEmptyCats) {
+      const items = byCat[cat] || [];
+      const catMeta = state.categories[cat];
+      const isExpanded = expandedTagCategories.has(cat);
+      const hasActiveInCat = Boolean(activeTagFilter) && items.some((t) => t.tag === activeTagFilter);
 
-        const headEl = document.createElement("div");
-        headEl.className = "tag-cat-head";
-        const dot = document.createElement("span");
-        dot.className = "cat-dot";
-        dot.style.background = catMeta?.color || "#3D5A58";
-        headEl.appendChild(dot);
-        headEl.appendChild(document.createTextNode(`${catMeta?.label || cat} (${items.length})`));
+      const sectionEl = document.createElement("div");
+      sectionEl.className = `tag-accordion-item${hasActiveInCat ? " has-active-tag" : ""}`;
 
-        const chipsWrap = document.createElement("div");
-        chipsWrap.className = "tag-cat-chips";
-        for (const { tag, count } of items) {
-          chipsWrap.appendChild(buildTagChip(tag, count));
+      const headBtn = document.createElement("button");
+      headBtn.type = "button";
+      headBtn.className = "tag-accordion-head";
+      headBtn.setAttribute("aria-expanded", String(isExpanded));
+
+      const leftSpan = document.createElement("span");
+      leftSpan.className = "tag-accordion-head-left";
+      const dot = document.createElement("span");
+      dot.className = "cat-dot";
+      dot.style.background = catMeta?.color || "#3D5A58";
+      leftSpan.appendChild(dot);
+      leftSpan.appendChild(
+        document.createTextNode(
+          `${catMeta?.label || cat} (${items.length})${hasActiveInCat ? " · 已选" : ""}`
+        )
+      );
+
+      const chevron = document.createElement("span");
+      chevron.className = "tag-accordion-chevron";
+      chevron.textContent = isExpanded ? "▾" : "▸";
+
+      headBtn.appendChild(leftSpan);
+      headBtn.appendChild(chevron);
+      headBtn.addEventListener("click", () => {
+        if (expandedTagCategories.has(cat)) {
+          expandedTagCategories.delete(cat);
+        } else {
+          expandedTagCategories.add(cat);
         }
+        syncInspector(store.state);
+      });
+      sectionEl.appendChild(headBtn);
 
-        groupEl.appendChild(headEl);
-        groupEl.appendChild(chipsWrap);
-        tagFrag.appendChild(groupEl);
+      if (isExpanded) {
+        const bodyEl = document.createElement("div");
+        bodyEl.className = "tag-accordion-body";
+        for (const { tag, count } of items) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = `tag-filter-chip${activeTagFilter === tag ? " is-active" : ""}`;
+          chip.textContent = `#${tag} (${count})`;
+          chip.addEventListener("click", () => {
+            activeTagFilter = activeTagFilter === tag ? "" : tag;
+            syncInspector(store.state);
+          });
+          bodyEl.appendChild(chip);
+        }
+        sectionEl.appendChild(bodyEl);
       }
+
+      tagFrag.appendChild(sectionEl);
     }
     dom.tagFilterBar.replaceChildren(tagFrag);
   }
@@ -2941,6 +2995,7 @@ const PERSIST_REASONS = new Set([
   "annotations",
   "freehand",
   "history",
+  "history-image",
   "followup",
   "layers",
   "prefs",
@@ -2972,7 +3027,19 @@ store.subscribe((state, reason) => {
     return;
   }
 
-  if (reason === "page" || reason === "notebook") {
+  if (reason === "page" || reason === "notebook" || reason === "history-image") {
+    if (reason === "history-image") {
+      // 撤回/重做恢复到不同图片版本时，同步恢复 pageFileMap 引用（若已缓存）
+      const activePage = store.getActivePage();
+      const restoredUrl = activePage?.imageUrl || activePage?.imageDataUrl || "";
+      if (activePage) {
+        if (restoredUrl && pageFileByImageUrl.has(restoredUrl)) {
+          pageFileMap.set(activePage.id, pageFileByImageUrl.get(restoredUrl));
+        } else {
+          pageFileMap.delete(activePage.id);
+        }
+      }
+    }
     syncActivePageStage(state, { refit: true });
     syncPagesSidebar(state);
     syncNotebookSwitcher(state);
@@ -2991,7 +3058,7 @@ store.subscribe((state, reason) => {
 
   if (reason === "tool") {
     renderer.syncToolState(state);
-    renderer.updateSelection(state.selectedIds);
+    renderer.updateSelection(state.selectedIds, state.selectedId);
     syncInspector(state);
     scheduleStageOverlaySync();
     return;
@@ -3021,7 +3088,7 @@ store.subscribe((state, reason) => {
   }
 
   if (state.image && reason === "selection") {
-    renderer.updateSelection(state.selectedIds);
+    renderer.updateSelection(state.selectedIds, state.selectedId);
   } else if (
     state.image &&
     reason !== "health" &&
@@ -3408,9 +3475,17 @@ function bindEvents() {
   window.addEventListener("pointerup", endSplitOrigPan);
   window.addEventListener("pointercancel", endSplitOrigPan);
 
-  // V1.8.0 右侧分类考点标签展开/收起开关
+  // V1.8.1 右侧手风琴分类标签一键全部展开/全部收起
   dom.btnToggleTags.addEventListener("click", () => {
-    isTagsExpanded = !isTagsExpanded;
+    const byCat = store.getAllNotebookTagsByCategory();
+    const nonEmptyCats = CATEGORY_ORDER.filter((cat) => (byCat[cat] || []).length > 0);
+    const allExpanded =
+      nonEmptyCats.length > 0 && nonEmptyCats.every((cat) => expandedTagCategories.has(cat));
+    if (allExpanded) {
+      expandedTagCategories.clear();
+    } else {
+      nonEmptyCats.forEach((cat) => expandedTagCategories.add(cat));
+    }
     syncInspector(store.state);
   });
 
@@ -3468,24 +3543,15 @@ function bindEvents() {
     store.setFontPreset(dom.selectFontPreset.value);
   });
 
-  // V1.8.0 三态引导线循环切换：智能（图外自动显示/图内自动隐藏）→ 全显 → 隐藏
+  // V1.8.1 三态引导线循环切换：点选（默认仅点中时显示 1 条）→ 全显 → 隐藏
   dom.btnToggleArrows.addEventListener("click", () => {
     const nextMode = store.cycleArrowMode();
-    if (!hasShownOutsideArrowHint) {
-      hasShownOutsideArrowHint = true;
-      showToast(
-        "批注默认排在图外画布，可自由拖入图内，图外自动附柔和引导线",
-        "info",
-        4000
-      );
-      return;
-    }
     const modeDesc = {
-      auto: "引导线已切回「智能」：图外批注自动附曲线引导线，拖入图内自动隐去",
-      all: "引导线已切为「全显」：全部批注均显示引导线",
+      selected: "引导线已切为「点选」：默认隐藏，点击某条批注时仅显示该条 1 条箭头",
+      all: "引导线已切为「全显」：全部批注均显示曲线引导线",
       none: "引导线已切为「隐藏」：隐藏全部引导线",
     };
-    showToast(modeDesc[nextMode] || "", "info", 2600);
+    showToast(modeDesc[nextMode] || "", "info", 2800);
   });
 
   // V2.2 当前页 90° 无损旋转与手动裁边工具切换
@@ -3568,17 +3634,25 @@ function bindEvents() {
     store.toggleLayer(pill.dataset.category);
   });
 
-  // 撤销 / 重做按钮
-  dom.btnUndo.addEventListener("click", () => {
+  // 撤销 / 重做按钮（支持批注、自由笔、裁边与旋转全撤销并友好提示）
+  const runUndoWithFeedback = () => {
     commitPendingTextHistory();
     commitPendingNudgeHistory();
-    store.undo();
-  });
-  dom.btnRedo.addEventListener("click", () => {
+    const res = store.undo();
+    if (res && res.imageChanged) {
+      showToast("已撤回裁剪/旋转更改，恢复原图与原批注", "info", 2600);
+    }
+  };
+  const runRedoWithFeedback = () => {
     commitPendingTextHistory();
     commitPendingNudgeHistory();
-    store.redo();
-  });
+    const res = store.redo();
+    if (res && res.imageChanged) {
+      showToast("已重做裁剪/旋转更改", "info", 2200);
+    }
+  };
+  dom.btnUndo.addEventListener("click", runUndoWithFeedback);
+  dom.btnRedo.addEventListener("click", runRedoWithFeedback);
 
   // 新增批注 / 智能避让重排 / V1.7.0 整页批注字号一键统调
   dom.btnAddAnnotation.addEventListener("click", handleAddManualAnnotation);
@@ -3625,7 +3699,7 @@ function bindEvents() {
       const { width, height, drawnCount } = await copyMergedPngToClipboard(pageSource, {
         fontPreset: store.state.fontPreset,
         showArrows: Boolean(store.state.showArrows),
-        arrowMode: store.state.arrowMode || "auto",
+        arrowMode: normalizeArrowMode(store.state.arrowMode, store.state.showArrows),
         compareOriginal: store.state.compareOriginal,
       });
       showToast(
@@ -4540,9 +4614,11 @@ function bindEvents() {
       evt.preventDefault();
       commitPendingNudgeHistory();
       if (evt.shiftKey) {
-        store.redo();
+        const res = store.redo();
+        if (res && res.imageChanged) showToast("已重做裁剪/旋转更改", "info", 2200);
       } else {
-        store.undo();
+        const res = store.undo();
+        if (res && res.imageChanged) showToast("已撤回裁剪/旋转更改，恢复原图与原批注", "info", 2600);
       }
       return;
     }
@@ -4550,7 +4626,8 @@ function bindEvents() {
     if (mod && evt.key.toLowerCase() === "y") {
       evt.preventDefault();
       commitPendingNudgeHistory();
-      store.redo();
+      const res = store.redo();
+      if (res && res.imageChanged) showToast("已重做裁剪/旋转更改", "info", 2200);
       return;
     }
 
