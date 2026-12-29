@@ -91,6 +91,7 @@ def analyze_note_image(
         ink_grid=ink_grid.tolist(),
         content_regions=content_regions,
         paper_bounds=paper_bounds,
+        is_dark_bg=bool(is_dark_mode),
     )
 
 

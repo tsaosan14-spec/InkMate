@@ -30,11 +30,17 @@ CLOSE_EDGE_LIMIT = 0.085
 # 第二阶段兜底距离阈值（超过后施加极陡增惩罚，严控不飞离 5~6 行）
 NEAR_DY_LIMIT = 0.12
 LONG_ARROW_LIMIT = 0.12
-# V1.8.0 默认图外右侧批注栏排布参数
-OUTSIDE_RIGHT_X = 1.045
-OUTSIDE_MIN_GAP = 0.018
-OUTSIDE_MIN_Y = -0.04
-OUTSIDE_MAX_Y = 1.04
+# V1.9.0 左右双侧图外批注栏排布参数（收紧左右栏宽度与间隙，零重叠同时最大化屏幕阅读放大率）
+OUTSIDE_RIGHT_X = 1.032
+OUTSIDE_LEFT_GAP = 0.032
+OUTSIDE_MIN_GAP = 0.024
+OUTSIDE_TOP_HARD = -0.18
+OUTSIDE_TOP_SOFT = -0.04
+OUTSIDE_BOTTOM_SOFT = 1.04
+OUTSIDE_BOTTOM_HARD = 2.35
+# 触发左右双栏智能分流的右侧总高门槛与扁横图宽高比门槛
+OUTSIDE_SPLIT_HEIGHT_LIMIT = 0.80
+OUTSIDE_LANDSCAPE_ASPECT_LIMIT = 1.35
 # 仅保留 AI / 手动精确锚点原位保真，不做大幅拉偏吸附的来源集合
 PRESERVE_ANCHOR_SOURCES = ("gemini", "openai", "manual")
 
@@ -44,16 +50,20 @@ def layout_annotations(
     ink_grid: list[list[float]],
     paper_bounds: Rect | None = None,
     prefer_margin_outside: bool = True,
+    image_width: int = 1000,
+    image_height: int = 1000,
 ) -> list[AnnotationItem]:
-    """为一组批注执行排版（V1.8.0 默认图外右侧画布整齐单列排布 + 绝对零堆叠）。
+    """为一组批注执行排版（V1.9.0 真实宽高比算高 + 左右双侧图外智能分流 + 绝对零堆叠）。
 
     规则：
     1. 对 `source` 为 `gemini`/`openai`/`manual` 的精确锚点严格保真原位，禁止墨迹吸附拉偏；
        仅对 `mock` 盲猜锚点做局部笔迹吸附；
-    2. `prefer_margin_outside=True`（默认）：按 `anchor.cy` 从上到下整齐排在图片右侧画布外
-       `x = 1.045`（宽度 0.33~0.37），顺序无重叠推挤 + 上下均衡回拉，保证数学 100% 零堆叠、零压原图；
+    2. `prefer_margin_outside=True`（默认）：结合真实 `image_width` / `image_height` 与前端
+       `renderer.js` 精确一致的像素折行公式算高；若右侧一栏放得下则全排右侧（`x=1.032`），
+       若扁横图或批注偏多导致右侧放不下（总高 > 0.80 或扁横图 >= 4 条），自动智能分流到左/右双栏各自独立防碰撞推挤，
+       数学保证 100% 零重叠、绝不反向压回重叠；
     3. `prefer_margin_outside=False`：执行图内多形状贴身避让 + 页边齐列；若图内塞满仍可能重叠，
-       自动无缝外溢到 `x = 1.045` 右侧画布，彻底杜绝任何场景下的批注堆叠。
+       自动无缝外溢到右侧图外画布，彻底杜绝任何场景下的批注堆叠。
     """
     if not annotations:
         return []
@@ -71,9 +81,14 @@ def layout_annotations(
         else:
             resolved_anchors.append(_snap_anchor_to_ink(ann.anchor, grid, safe_bounds))
 
-    # V1.8.0 默认模式：图外右侧画布整齐单列排布（100% 零堆叠、零压原图）
+    # V1.9.0 默认模式：按真实宽高比算高 + 左右双侧图外智能分流（100% 零堆叠、零压原图）
     if prefer_margin_outside:
-        return _layout_outside_right_margin(annotations, resolved_anchors)
+        return _layout_outside_margins(
+            annotations,
+            resolved_anchors,
+            image_width=image_width,
+            image_height=image_height,
+        )
 
     # 图内避让模式：多形状贴身搜索 + 防交叉 + 极端拥挤时自动外溢图外右侧
     box_variants_list = [
@@ -108,7 +123,13 @@ def layout_annotations(
 
         # 若图内极度拥挤导致与已有批注框发生重叠，自动外溢至右侧图外画布空位，绝不堆叠
         if any(_rect_intersection_area(best_box, pb, pad=0.0) > 0.0 for pb in placed_boxes):
-            best_box = _place_single_outside_right(ann, anchor, placed_boxes)
+            best_box = _place_single_outside_right(
+                ann,
+                anchor,
+                placed_boxes,
+                image_width=image_width,
+                image_height=image_height,
+            )
 
         placed_boxes.append(best_box)
         placed_segments.append(_estimate_arrow_segment(best_box, anchor))
@@ -120,7 +141,7 @@ def layout_annotations(
         )
         final_box = (
             best_box.clamped_canvas()
-            if best_box.x >= 0.98
+            if (best_box.x >= 0.98 or best_box.x2 <= 0.02)
             else _clamp_rect_to_bounds(best_box, safe_bounds)
         )
         results[idx] = replace(
@@ -141,120 +162,232 @@ def layout_annotations(
     )
 
 
-def _estimate_outside_box_size(text: str, font_size: int = 22) -> tuple[float, float]:
-    """估算图外右侧画布批注栏的整齐宽度（0.33~0.37）与紧凑高度。"""
+def _estimate_outside_box_size(
+    text: str,
+    font_size: int = 22,
+    image_width: int = 1000,
+    image_height: int = 1000,
+) -> tuple[float, float]:
+    """按前端 renderer.js 真实楷体像素折行参数精确估算图外批注框宽高（宁略高 5% 绝不低估）。"""
+    img_w = max(320.0, float(image_width or 1000))
+    img_h = max(240.0, float(image_height or 1000))
+    scale = max(0.85, img_w / 1000.0)
+    font_px = max(12.0, float(font_size or 22) * scale)
+    line_height_px = font_px * 1.44
+    pad_x_px = max(8.0, 9.0 * scale)
+    pad_y_px = max(6.0, 7.0 * scale)
+    safety_px = 10.0 * scale
+
     cleaned = (text or "").strip()
     if not cleaned:
-        return (0.33, 0.042)
+        min_h = max(0.036, (line_height_px + pad_y_px * 2.0 + safety_px) / img_h)
+        return (0.33, round(min_h, 4))
 
-    font_scale = max(0.65, min(1.55, font_size / 22.0))
     raw_lines = cleaned.splitlines() or [cleaned]
-    max_vis_len = max(
-        1.0,
-        max(sum(0.56 if ord(ch) < 128 else 1.0 for ch in ln) for ln in raw_lines),
-    )
-    # 短批注 0.33，长批注放宽至 0.37，整列右栏视觉统一修长
-    if max_vis_len <= 14:
-        box_w = 0.33
-    elif max_vis_len <= 24:
-        box_w = 0.35
-    else:
-        box_w = 0.37
+    # 对齐前端楷体/手写体真实像素宽：汉字 1.06 * fontPx，ASCII 0.62 * fontPx
+    line_vis_lens = [
+        max(1.0, sum(0.62 if ord(ch) < 128 else 1.06 for ch in ln)) for ln in raw_lines
+    ]
+    max_vis_len = max(line_vis_lens)
 
-    box_h = _estimate_height_for_width(
-        cleaned,
-        font_size,
-        box_w,
-        safe_bounds=None,
-        pad_w=0.018,
-        pad_h=0.010,
-        min_h=0.036,
-    )
+    # 左右图外栏收紧为修长聚气的 0.33 ~ 0.36，缩小整体双栏外扩宽度以显著提升屏幕阅读放大率
+    if max_vis_len <= 15.0:
+        box_w = 0.33
+    elif max_vis_len <= 26.0:
+        box_w = 0.345
+    else:
+        box_w = 0.36
+
+    # 与前端折行宽度严格对齐（额外留 7% 英文整词不腰斩与行末防孤行折行余量）
+    usable_px_w = max(font_px * 4.2, (box_w * img_w - pad_x_px * 2.0) * 0.93)
+    total_lines = 0
+    for vis_len in line_vis_lens:
+        text_px_w = vis_len * font_px
+        total_lines += max(1, int(math.ceil(text_px_w / usable_px_w)))
+
+    actual_px_h = total_lines * line_height_px + pad_y_px * 2.0 + safety_px
+    box_h = max(0.036, actual_px_h / img_h)
     return (round(box_w, 4), round(box_h, 4))
 
 
-def _layout_outside_right_margin(
-    annotations: list[AnnotationItem],
+def _stack_single_outside_column(
+    indices: list[int],
     anchors: list[Rect],
-) -> list[AnnotationItem]:
-    """将全部批注按锚点纵坐标自上而下排布在图片右侧图外画布（x = 1.045），数学保证 100% 零堆叠。"""
-    n = len(annotations)
-    order = sorted(range(n), key=lambda idx: (anchors[idx].cy, anchors[idx].cx))
+    size_map: dict[int, tuple[float, float]],
+    side: str,
+    min_gap_y: float,
+) -> dict[int, Rect]:
+    """将单侧图外栏（left 或 right）内的批注按 anchor.cy 从上到下严格零重叠排布。
 
-    sizes: list[tuple[float, float]] = [
-        _estimate_outside_box_size(annotations[idx].text, annotations[idx].font_size)
-        for idx in order
+    数学保证：
+    - 任意相邻两条严格满足 y[i] >= y[i-1] + h[i-1] + min_gap_y；
+    - 绝不因为底部超界就把已排开的框反向压回重叠！底部允许自然延伸至 OUTSIDE_BOTTOM_HARD。
+    """
+    if not indices:
+        return {}
+
+    ordered = sorted(indices, key=lambda idx: (anchors[idx].cy, anchors[idx].cx))
+    n = len(ordered)
+    heights = [size_map[idx][1] for idx in ordered]
+    widths = [size_map[idx][0] for idx in ordered]
+
+    # 1. 初始理想 y：与各自锚点垂直居中对齐
+    ys = [
+        max(OUTSIDE_TOP_SOFT, anchors[idx].cy - heights[pos] / 2.0)
+        for pos, idx in enumerate(ordered)
     ]
-    ys: list[float] = []
-    for pos, idx in enumerate(order):
-        _, bh = sizes[pos]
-        desired_y = anchors[idx].cy - bh / 2.0
-        clamped_y = max(OUTSIDE_MIN_Y, min(OUTSIDE_MAX_Y - bh, desired_y))
-        ys.append(clamped_y)
 
-    # 第一遍：自上而下严格顺序推挤，保证任意相邻两条之间至少留 OUTSIDE_MIN_GAP
+    # 2. 自上而下严格推挤，保证相邻间距 >= min_gap_y
     for pos in range(1, n):
-        min_y = ys[pos - 1] + sizes[pos - 1][1] + OUTSIDE_MIN_GAP
+        min_y = ys[pos - 1] + heights[pos - 1] + min_gap_y
         if ys[pos] < min_y:
             ys[pos] = min_y
 
-    # 第二遍：若最后一条超出底部软界 OUTSIDE_MAX_Y，则自下而上均衡回拉（同时严守最小间距）
-    last_bottom = ys[-1] + sizes[-1][1]
-    if last_bottom > OUTSIDE_MAX_Y:
-        overflow = last_bottom - OUTSIDE_MAX_Y
-        ys[-1] -= overflow
-        for pos in range(n - 2, -1, -1):
-            max_y = ys[pos + 1] - sizes[pos][1] - OUTSIDE_MIN_GAP
-            if ys[pos] > max_y:
-                ys[pos] = max_y
+    # 3. 仅当最后一条超出软底界 OUTSIDE_BOTTOM_SOFT 时，尝试温和向上均衡回拉（严守顶部底线与零重叠）
+    last_bottom = ys[-1] + heights[-1]
+    if last_bottom > OUTSIDE_BOTTOM_SOFT:
+        overflow = last_bottom - OUTSIDE_BOTTOM_SOFT
+        # 计算顶部最多可整体上移的安全空间，避免把整列压出画布顶边
+        total_span = sum(heights) + max(0, n - 1) * min_gap_y
+        if total_span <= (OUTSIDE_BOTTOM_SOFT - OUTSIDE_TOP_HARD):
+            ys[-1] -= overflow
+            for pos in range(n - 2, -1, -1):
+                max_y = ys[pos + 1] - heights[pos] - min_gap_y
+                if ys[pos] > max_y:
+                    ys[pos] = max_y
+            # 若回拉碰顶，则整体下移回顶界，再严格复推一遍绝不重叠
+            if ys[0] < OUTSIDE_TOP_HARD:
+                shift = OUTSIDE_TOP_HARD - ys[0]
+                ys = [y + shift for y in ys]
+        else:
+            # 单栏内容本身高于一屏：优先从顶部温和起点自然向下顺延，彻底禁止反向压叠！
+            if ys[0] > OUTSIDE_TOP_SOFT:
+                shift = min(overflow, ys[0] - OUTSIDE_TOP_SOFT)
+                ys = [y - shift for y in ys]
 
-    # 第三遍：若回拉把顶部推过硬顶界 -0.10，则统一温和下移回安全画布并再次确保严格无重叠
-    if ys[0] < -0.10:
-        shift = -0.10 - ys[0]
-        ys = [y + shift for y in ys]
+        # 终极自上而下零重叠铁律复核
         for pos in range(1, n):
-            min_y = ys[pos - 1] + sizes[pos - 1][1] + OUTSIDE_MIN_GAP
+            min_y = ys[pos - 1] + heights[pos - 1] + min_gap_y
             if ys[pos] < min_y:
                 ys[pos] = min_y
 
-    results: list[AnnotationItem | None] = [None] * n
-    for pos, idx in enumerate(order):
-        ann = annotations[idx]
-        bw, bh = sizes[pos]
-        box = Rect(OUTSIDE_RIGHT_X, round(ys[pos], 4), bw, bh).clamped_canvas()
-        results[idx] = replace(
-            ann,
-            anchor=anchors[idx].clamped(0.01),
-            box=box,
-            cloze_box=ann.cloze_box.clamped(0.01) if ann.cloze_box else None,
-        )
+    placed: dict[int, Rect] = {}
+    for pos, idx in enumerate(ordered):
+        bw = widths[pos]
+        bh = heights[pos]
+        bx = OUTSIDE_RIGHT_X if side == "right" else round(-(bw + OUTSIDE_LEFT_GAP), 4)
+        # 注意：绝不用 clamped_canvas 的 max_y 把长栏底部框拍回与上一条重叠，直接保留安全延伸范围
+        by = round(max(OUTSIDE_TOP_HARD, min(OUTSIDE_BOTTOM_HARD - bh, ys[pos])), 4)
+        placed[idx] = Rect(bx, by, bw, bh)
+    return placed
 
-    return [item for item in results if item is not None]
+
+def _layout_outside_margins(
+    annotations: list[AnnotationItem],
+    anchors: list[Rect],
+    *,
+    image_width: int = 1000,
+    image_height: int = 1000,
+) -> list[AnnotationItem]:
+    """V1.9.0 左右双侧图外智能分流排布：右侧放得下全排右栏，放不下自动均衡分流左右双栏。"""
+    n = len(annotations)
+    img_w = max(320.0, float(image_width or 1000))
+    img_h = max(240.0, float(image_height or 1000))
+    scale = max(0.85, img_w / 1000.0)
+    min_gap_y = max(OUTSIDE_MIN_GAP, (18.0 * scale) / img_h)
+
+    size_map: dict[int, tuple[float, float]] = {
+        idx: _estimate_outside_box_size(
+            annotations[idx].text,
+            annotations[idx].font_size,
+            image_width=int(img_w),
+            image_height=int(img_h),
+        )
+        for idx in range(n)
+    }
+
+    total_right_h = sum(size_map[idx][1] for idx in range(n)) + max(0, n - 1) * min_gap_y
+    aspect_ratio = img_w / max(1.0, img_h)
+    should_split_dual = (
+        n >= 2
+        and (
+            total_right_h > OUTSIDE_SPLIT_HEIGHT_LIMIT
+            or (aspect_ratio >= OUTSIDE_LANDSCAPE_ASPECT_LIMIT and n >= 4)
+        )
+    )
+
+    if not should_split_dual:
+        # 右侧一栏舒展放得下且留白充裕，全部整齐排在右侧栏
+        placed_boxes = _stack_single_outside_column(
+            list(range(n)), anchors, size_map, "right", min_gap_y
+        )
+    else:
+        # 积极启用左右双栏均衡分流：优先靠左锚点去左栏、靠右锚点去右栏，并保持数量/高度基本均衡
+        target_left = n // 2
+        by_cx = sorted(range(n), key=lambda idx: (anchors[idx].cx, anchors[idx].cy))
+        left_indices = list(by_cx[:target_left])
+        right_indices = list(by_cx[target_left:])
+
+        # 若两侧总高度差偏大，微调边界 1 条（保证 |left - right| <= 1）使双栏视觉更匀称
+        left_h = sum(size_map[i][1] for i in left_indices)
+        right_h = sum(size_map[i][1] for i in right_indices)
+        if right_indices and (right_h - left_h) > 0.20 and (len(left_indices) + 1 - (len(right_indices) - 1)) <= 1:
+            move_idx = min(right_indices, key=lambda idx: anchors[idx].cx)
+            right_indices.remove(move_idx)
+            left_indices.append(move_idx)
+
+        placed_left = _stack_single_outside_column(
+            left_indices, anchors, size_map, "left", min_gap_y
+        )
+        placed_right = _stack_single_outside_column(
+            right_indices, anchors, size_map, "right", min_gap_y
+        )
+        placed_boxes = {**placed_left, **placed_right}
+
+    results: list[AnnotationItem] = []
+    for idx, ann in enumerate(annotations):
+        results.append(
+            replace(
+                ann,
+                anchor=anchors[idx].clamped(0.01),
+                box=placed_boxes[idx],
+                cloze_box=ann.cloze_box.clamped(0.01) if ann.cloze_box else None,
+            )
+        )
+    return results
 
 
 def _place_single_outside_right(
     ann: AnnotationItem,
     anchor: Rect,
     placed_boxes: list[Rect],
+    *,
+    image_width: int = 1000,
+    image_height: int = 1000,
 ) -> Rect:
     """图内极端拥挤时，将单条溢出批注安全落入右侧图外画布空位（绝不与已有框重叠）。"""
-    bw, bh = _estimate_outside_box_size(ann.text, ann.font_size)
-    desired_y = max(OUTSIDE_MIN_Y, min(OUTSIDE_MAX_Y - bh, anchor.cy - bh / 2.0))
+    bw, bh = _estimate_outside_box_size(
+        ann.text,
+        ann.font_size,
+        image_width=image_width,
+        image_height=image_height,
+    )
+    desired_y = max(OUTSIDE_TOP_SOFT, min(OUTSIDE_BOTTOM_SOFT - bh, anchor.cy - bh / 2.0))
     cand_ys = [desired_y]
-    for step in range(1, 24):
-        delta = step * 0.032
+    for step in range(1, 32):
+        delta = step * 0.036
         cand_ys.append(desired_y + delta)
         cand_ys.append(desired_y - delta)
 
     for cy in cand_ys:
-        if cy < -0.10 or cy + bh > 1.10:
+        if cy < OUTSIDE_TOP_HARD or cy + bh > OUTSIDE_BOTTOM_HARD:
             continue
         cand = Rect(OUTSIDE_RIGHT_X, round(cy, 4), bw, bh)
         if all(_rect_intersection_area(cand, pb, pad=OUTSIDE_MIN_GAP * 0.5) == 0.0 for pb in placed_boxes):
-            return cand.clamped_canvas()
+            return cand
 
     max_bottom = max((pb.y2 for pb in placed_boxes if pb.x >= 0.98), default=0.05)
-    return Rect(OUTSIDE_RIGHT_X, round(min(1.10 - bh, max_bottom + OUTSIDE_MIN_GAP), 4), bw, bh).clamped_canvas()
+    return Rect(OUTSIDE_RIGHT_X, round(min(OUTSIDE_BOTTOM_HARD - bh, max_bottom + OUTSIDE_MIN_GAP), 4), bw, bh)
 
 
 def _compute_safe_bounds(paper_bounds: Rect | None) -> Rect:

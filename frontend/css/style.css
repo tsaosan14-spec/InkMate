@@ -1308,12 +1308,21 @@ body {
   width: 100%;
   height: 100%;
   overflow: auto;
-  padding: 72px 120px 120px;
+  padding: 44px 48px 72px;
   display: flex;
 }
 
-.stage-scroll.has-outside-notes {
-  padding: 72px 460px 120px 110px;
+.stage-scroll.has-outside-notes,
+.stage-scroll.has-outside-right {
+  padding-right: 120px;
+}
+
+.stage-scroll.has-outside-left {
+  padding-left: 120px;
+}
+
+.stage-scroll.has-outside-bottom {
+  padding-bottom: 110px;
 }
 
 .stage-scroll.can-pan,
@@ -1516,6 +1525,11 @@ body {
   stroke-linecap: round;
   stroke-linejoin: round;
   mix-blend-mode: multiply;
+}
+
+/* V1.9.0 黑底深色图自动切换 screen 滤色霓虹荧光笔，黑底通透鲜亮、白字保持晶莹纯白 */
+.freehand-highlighter-path.is-dark-screen {
+  mix-blend-mode: screen;
 }
 
 /* SVG 批注交互样式 */

@@ -27,6 +27,7 @@ from app.services.annotator.base import (
     build_usage_dict,
     build_vision_prompt,
     make_empty_usage,
+    map_local_ocr_lines_to_page,
     normalize_crop_box,
     parse_annotations_json,
     parse_vision_payload,
@@ -34,6 +35,7 @@ from app.services.annotator.base import (
     prepare_full_image_base64,
     sanitize_custom_hint,
 )
+from app.services.ocr_service import extract_ocr_lines
 
 try:
     from google import genai  # type: ignore[import-not-found]
@@ -45,6 +47,8 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 FAST_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 # 客户端请求超时（毫秒）：V1.8.1 放宽至 35 秒保障高清发图 + 中度思考稳定完成
 GEMINI_TIMEOUT_MS = 35_000
+# 限制底层 google-genai SDK 最大尝试次数（最多 2 次），避免代理瞬断时默认 4~5 次退避重试卡成两分钟
+GEMINI_MAX_RETRY_ATTEMPTS = 2
 
 # Interactions API 结构化输出 JSON Schema（V1.8.1：先 line_text 再 quote 再 box_2d + 词级 cloze_quote/cloze_box_2d）
 GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
@@ -60,6 +64,9 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "line_index": {
+                        "type": "integer",
+                    },
                     "line_text": {
                         "type": "string",
                     },
@@ -122,7 +129,7 @@ class GeminiAnnotator(BaseAnnotator):
         self.last_page_summary = ""
 
     def _get_client(self) -> Any:
-        """校验密钥并构造带 30 秒超时的 google-genai 客户端。"""
+        """校验密钥并构造带 35 秒超时与有限重试（attempts=2）的 google-genai 客户端。"""
         if not self.api_key:
             raise ValueError("尚未配置 GEMINI_API_KEY，无法调用 Gemini 视觉批注服务。")
         sdk = genai
@@ -134,10 +141,19 @@ class GeminiAnnotator(BaseAnnotator):
                     "未检测到 google-genai 依赖，请先安装 google-genai>=3.8.0。"
                 ) from exc
             sdk = runtime_genai
-        return sdk.Client(
-            api_key=self.api_key,
-            http_options={"timeout": GEMINI_TIMEOUT_MS},
-        )
+        http_options = _build_http_options(sdk)
+        try:
+            return sdk.Client(
+                api_key=self.api_key,
+                http_options=http_options,
+            )
+        except (TypeError, ValueError):
+            if "retry_options" in http_options:
+                return sdk.Client(
+                    api_key=self.api_key,
+                    http_options={"timeout": GEMINI_TIMEOUT_MS},
+                )
+            raise
 
     def _run_with_fallback(self, client: Any, payload_builder: Any) -> Any:
         """执行 Interactions API 请求；较重模型超时或断连时自动降级重试极速模型一次。"""
@@ -170,18 +186,28 @@ class GeminiAnnotator(BaseAnnotator):
         if not image_bytes:
             raise ValueError("Gemini 视觉批注需要提供原始笔记图片数据（image_bytes）。")
 
+        ocr_lines = extract_ocr_lines(image_bytes, is_dark_bg=analysis.is_dark_bg)
         image_b64 = _prepare_image_base64(image_bytes)
         prompt = _build_vision_prompt(
             analysis.paper_bounds,
             subject=subject,
             style=style,
             custom_hint=custom_hint,
+            ocr_lines=ocr_lines,
         )
 
+        # 有本地 OCR 词级精准锚定护航时改用 low 思考档（极速 6~14s 消灭 126s 长尾）；无 OCR 时保持 medium 保障纯视觉定位
+        vision_thinking = "low" if ocr_lines else "medium"
         client = self._get_client()
         interaction = self._run_with_fallback(
             client,
-            lambda c, m: _create_interaction(c, m, prompt, image_b64),
+            lambda c, m: _create_interaction(
+                c,
+                m,
+                prompt,
+                image_b64,
+                thinking_level=vision_thinking,
+            ),
         )
 
         raw_text = _extract_interaction_text(interaction)
@@ -202,6 +228,7 @@ class GeminiAnnotator(BaseAnnotator):
             max_items=6,
             id_prefix="ann",
             image_bytes=image_bytes,
+            ocr_lines=ocr_lines,
         )
         if not draft_items:
             raise RuntimeError("Gemini 返回结果中未解析出有效的纸面批注条目，请重试或切换模拟模式。")
@@ -210,6 +237,8 @@ class GeminiAnnotator(BaseAnnotator):
             draft_items,
             analysis.ink_grid,
             paper_bounds=analysis.paper_bounds,
+            image_width=analysis.width,
+            image_height=analysis.height,
         )
         return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]
 
@@ -230,18 +259,33 @@ class GeminiAnnotator(BaseAnnotator):
         if not image_bytes:
             raise ValueError("Gemini 局部精批需要提供原始笔记图片数据（image_bytes）。")
 
+        import base64 as _b64
+
         norm_crop = normalize_crop_box(crop_box)
         cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=1440, quality=90)
+        local_ocr_lines = extract_ocr_lines(
+            _b64.b64decode(cropped_b64),
+            is_dark_bg=analysis.is_dark_bg,
+        )
+        page_ocr_lines = map_local_ocr_lines_to_page(local_ocr_lines, norm_crop)
         prompt = build_region_vision_prompt(
             subject=subject,
             style=style,
             custom_hint=custom_hint,
+            ocr_lines=local_ocr_lines,
         )
 
+        region_thinking = "low" if local_ocr_lines else "medium"
         client = self._get_client()
         interaction = self._run_with_fallback(
             client,
-            lambda c, m: _create_interaction(c, m, prompt, cropped_b64),
+            lambda c, m: _create_interaction(
+                c,
+                m,
+                prompt,
+                cropped_b64,
+                thinking_level=region_thinking,
+            ),
         )
 
         raw_text = _extract_interaction_text(interaction)
@@ -261,16 +305,19 @@ class GeminiAnnotator(BaseAnnotator):
             max_items=3,
             id_prefix="reg",
             image_bytes=image_bytes,
+            ocr_lines=page_ocr_lines,
         )
         if not draft_items:
             raise RuntimeError("Gemini 未在该框选区域识别出有效批注，请适当放大选区后重试。")
 
-        # 把已有批注框标记进临时墨迹网格并避开已有图外右侧框，零重叠追加新精批
+        # 把已有批注框标记进临时墨迹网格并避开已有图外双侧框，零重叠追加新精批
         occupied_grid = build_ink_grid_with_occupied(analysis.ink_grid, existing_annotations)
         laid_out = layout_annotations(
             draft_items,
             occupied_grid,
             paper_bounds=analysis.paper_bounds,
+            image_width=analysis.width,
+            image_height=analysis.height,
         )
         laid_out = avoid_existing_outside_boxes(laid_out, existing_annotations)
         return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]
@@ -318,13 +365,35 @@ class GeminiAnnotator(BaseAnnotator):
         return answer
 
 
+def _supports_http_retry_options(sdk: Any) -> bool:
+    """检测当前 google-genai SDK 的 types.HttpOptions 是否原生支持 retry_options 字段。"""
+    types_mod = getattr(sdk, "types", None)
+    http_opts_cls = getattr(types_mod, "HttpOptions", None)
+    if http_opts_cls is None:
+        return False
+    fields = getattr(http_opts_cls, "model_fields", None)
+    if not isinstance(fields, dict):
+        fields = getattr(http_opts_cls, "__fields__", None)
+    return isinstance(fields, dict) and "retry_options" in fields
+
+
+def _build_http_options(sdk: Any) -> dict[str, Any]:
+    """构造 google-genai 客户端 http_options：35s 超时，并在 SDK 支持时显式限制最多 2 次尝试。"""
+    http_options: dict[str, Any] = {"timeout": GEMINI_TIMEOUT_MS}
+    if _supports_http_retry_options(sdk):
+        http_options["retry_options"] = {"attempts": GEMINI_MAX_RETRY_ATTEMPTS}
+    return http_options
+
+
 def _create_interaction(
     client: Any,
     model: str,
     prompt: str,
     image_b64: str,
+    *,
+    thinking_level: str | None = None,
 ) -> Any:
-    """统一封装视觉结构化输出 Interactions API 调用，对 flash-lite 启用 medium 中度思考保障精准定位。"""
+    """统一封装视觉结构化输出 Interactions API 调用：有 OCR 护航用 low 极速档，无 OCR 用 medium 精准档。"""
     kwargs: dict[str, Any] = {
         "model": model,
         "store": False,
@@ -339,7 +408,7 @@ def _create_interaction(
         },
     }
     if "flash-lite" in model.lower():
-        kwargs["generation_config"] = {"thinking_level": "medium"}
+        kwargs["generation_config"] = {"thinking_level": thinking_level or "medium"}
     return client.interactions.create(**kwargs)
 
 
@@ -472,12 +541,14 @@ def _build_vision_prompt(
     subject: str = "general",
     style: str = "gentle",
     custom_hint: str = "",
+    ocr_lines: list[Any] | None = None,
 ) -> str:
     return build_vision_prompt(
         paper_bounds=paper_bounds,
         subject=subject,
         style=style,
         custom_hint=custom_hint,
+        ocr_lines=ocr_lines,
     )
 
 

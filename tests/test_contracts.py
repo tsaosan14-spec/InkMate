@@ -334,7 +334,7 @@ class TestContracts(unittest.TestCase):
 
         self.assertEqual(
             schema_fields.get("RelayoutRequest"),
-            {"image_id", "annotations", "prefer_margin_outside"},
+            {"image_id", "annotations", "prefer_margin_outside", "image_width", "image_height"},
         )
         self.assertEqual(
             schema_fields.get("InkPreviewRequest"),
@@ -602,8 +602,8 @@ class TestContracts(unittest.TestCase):
         self.assertIn("clipboardData.files", app_text)
         self.assertIn("toggleShortcutsModal", app_text)
         self.assertIn("inkPulseRing", css_text)
-        # V1.5.0 ~ V1.8.1 专业画板与实测重构契约与防回归断言
-        self.assertIn("V1.8.1", html_text)
+        # V1.5.0 ~ V1.9.0 专业画板与实测重构契约与防回归断言
+        self.assertIn("V1.9.0", html_text)
         self.assertRegex(html_text, r'id="prop-rotation"[^>]*min="-8"[^>]*max="8"')
         # V1.6.0 多本持久化与旧键无损迁移
         self.assertIn("notebooks_index", storage_text)

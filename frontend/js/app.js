@@ -333,15 +333,26 @@ async function apiFollowup(payload) {
   return res.json();
 }
 
-async function apiRelayoutNotes(imageId, annotations, { preferMarginOutside = true } = {}) {
+async function apiRelayoutNotes(
+  imageId,
+  annotations,
+  { preferMarginOutside = true, imageWidth = null, imageHeight = null } = {}
+) {
+  const payload = {
+    image_id: imageId,
+    annotations,
+    prefer_margin_outside: Boolean(preferMarginOutside),
+  };
+  if (Number.isFinite(imageWidth) && imageWidth > 0) {
+    payload.image_width = Math.round(imageWidth);
+  }
+  if (Number.isFinite(imageHeight) && imageHeight > 0) {
+    payload.image_height = Math.round(imageHeight);
+  }
   const res = await fetch("/api/notes/relayout", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      image_id: imageId,
-      annotations,
-      prefer_margin_outside: Boolean(preferMarginOutside),
-    }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await parseErrorDetail(res, "智能重排失败"));
   return res.json();
@@ -397,13 +408,51 @@ async function apiLoadBackup(name) {
   return res.json();
 }
 
-// ==================== 轻提示工具 ====================
+// ==================== 轻提示工具（V1.9.0 防刷屏堆叠：同类合并 + 最多同时显示 2 条） ====================
+function deriveToastMergeKey(message) {
+  const text = String(message || "");
+  if (text.startsWith("已同步放大本页") || text.startsWith("已同步缩小本页") || text.startsWith("本页全部批注已达")) {
+    return "page-font-adjust";
+  }
+  if (text.startsWith("引导线已切")) {
+    return "arrow-mode-switch";
+  }
+  return text;
+}
+
 function showToast(message, type = "info", durationMs = 3200) {
+  const container = dom.toastContainer;
+  if (!container) return;
+
+  const mergeKey = deriveToastMergeKey(message);
+  const cls = `toast${type === "error" ? " is-error" : type === "success" ? " is-success" : ""}`;
+  const lastEl = container.lastElementChild;
+
+  // 若最新一条与本次完全相同或属同类高频操作，原地复用并重置定时器，绝不叠罗汉
+  if (lastEl && lastEl.dataset.toastKey === mergeKey) {
+    lastEl.className = cls;
+    lastEl.textContent = message;
+    if (lastEl._toastTimer) clearTimeout(lastEl._toastTimer);
+    lastEl._toastTimer = setTimeout(() => {
+      lastEl.remove();
+    }, durationMs);
+    return;
+  }
+
+  // 严格限制最多同时显示 2 条轻提示，超出自动移除最旧一条
+  while (container.children.length >= 2) {
+    const oldest = container.firstElementChild;
+    if (!oldest) break;
+    if (oldest._toastTimer) clearTimeout(oldest._toastTimer);
+    oldest.remove();
+  }
+
   const el = document.createElement("div");
-  el.className = `toast${type === "error" ? " is-error" : type === "success" ? " is-success" : ""}`;
+  el.className = cls;
+  el.dataset.toastKey = mergeKey;
   el.textContent = message;
-  dom.toastContainer.appendChild(el);
-  setTimeout(() => {
+  container.appendChild(el);
+  el._toastTimer = setTimeout(() => {
     el.remove();
   }, durationMs);
 }
@@ -779,6 +828,7 @@ function buildCurrentPageExportSource() {
     imageUrl: dom.noteImage.src || activePage.imageUrl || activePage.imageDataUrl,
     imageWidth: dom.noteImage.naturalWidth || store.state.image.width,
     imageHeight: dom.noteImage.naturalHeight || store.state.image.height,
+    isDarkBg: Boolean(store.state.image.isDarkBg || activePage.isDarkBg),
     annotations: store.state.annotations,
     freehandStrokes: store.state.freehandStrokes,
     visibleLayers: store.state.visibleLayers,
@@ -1030,7 +1080,62 @@ function commitPendingNudgeHistory() {
   }
 }
 
-// ==================== 画布尺寸、缩放适配与 V1.4.0/V1.8.0 图外适应 / 悬浮微工具条 / 小地图同步 ====================
+// ==================== V1.9.0 48×48 客户端暗底快速感知与四向图外自适应视野 ====================
+/** 用 48×48 离屏小画布瞬间判定深色/黑底截图（<2ms，与后端 median<95 && p70<118 口径一致） */
+function detectDarkBackgroundFromImage(imgEl) {
+  if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) return false;
+  try {
+    const size = 48;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(imgEl, 0, 0, size, size);
+    const data = ctx.getImageData(0, 0, size, size).data;
+    const grays = new Uint8Array(size * size);
+    for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+      grays[p] = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+    }
+    grays.sort();
+    const median = grays[Math.floor(grays.length * 0.5)];
+    const p70 = grays[Math.floor(grays.length * 0.7)];
+    return median < 95 && p70 < 118;
+  } catch {
+    return false;
+  }
+}
+
+/** 精确测量当前页在左/右/下三向的图外批注扩展比例 */
+function getPageOutsideMetrics(state = store.state) {
+  const anns = Array.isArray(state?.annotations) ? state.annotations : [];
+  let minX = 0;
+  let maxX = 1;
+  let minY = 0;
+  let maxY = 1;
+  for (const ann of anns) {
+    if (!ann || ann.visible === false) continue;
+    if (state.visibleLayers?.[ann.category] === false) continue;
+    const b = ann.box;
+    if (!b) continue;
+    minX = Math.min(minX, b.x);
+    maxX = Math.max(maxX, b.x + b.w);
+    minY = Math.min(minY, b.y);
+    maxY = Math.max(maxY, b.y + b.h);
+  }
+  const leftExtra = Math.max(0, -minX);
+  const rightExtra = Math.max(0, maxX - 1);
+  const bottomExtra = Math.max(0, maxY - 1);
+  return {
+    leftExtra,
+    rightExtra,
+    bottomExtra,
+    hasLeft: leftExtra > 0.02,
+    hasRight: rightExtra > 0.02,
+    hasBottom: bottomExtra > 0.04,
+    hasAny: leftExtra > 0.02 || rightExtra > 0.02 || bottomExtra > 0.04 || minY < -0.02,
+  };
+}
+
 function pageHasOutsideAnnotations(state = store.state) {
   return (state.annotations || []).some(
     (ann) => ann && ann.visible !== false && isAnnotationOutsideImage(ann.box)
@@ -1043,12 +1148,14 @@ function computeFitZoom() {
   const rect = isSplitCompareActive
     ? dom.stageScroll.getBoundingClientRect()
     : dom.canvasViewport.getBoundingClientRect();
-  const hasOutside = pageHasOutsideAnnotations(store.state);
-  const effectiveW = hasOutside ? image.width * 1.44 : image.width;
-  const availW = Math.max(220, rect.width - (isSplitCompareActive ? 44 : 80));
-  const availH = Math.max(220, rect.height - 104);
-  const fitRatio = Math.min(availW / effectiveW, availH / image.height, 1.15);
-  return Math.max(0.25, Math.floor(fitRatio * 20) / 20);
+  const metrics = getPageOutsideMetrics(store.state);
+  const effectiveW = image.width * (1 + Math.min(0.55, metrics.leftExtra) + Math.min(0.55, metrics.rightExtra));
+  const effectiveH = image.height * (1 + Math.min(0.55, metrics.bottomExtra * 0.65));
+  const availW = Math.max(220, rect.width - (isSplitCompareActive ? 28 : 34));
+  const availH = Math.max(220, rect.height - 64);
+  const fitRatio = Math.min(availW / effectiveW, availH / effectiveH, 1.15);
+  // V1.9.0 精确到 1%（替代粗暴 5% 向下截断），让双栏在 1280×800 顶满画布 ~94%
+  return Math.max(0.25, Math.floor(fitRatio * 100) / 100);
 }
 
 /** 以任意视口坐标事件 evt（含 clientX, clientY）为锚点精准缩放到 nextZoom，保持光标下的字迹稳稳不动 */
@@ -1073,6 +1180,36 @@ function zoomToAtPoint(nextZoom, evt) {
   scheduleStageOverlaySync();
 }
 
+function syncStageOutsideClasses(state) {
+  const hasImage = Boolean(state.image);
+  const metrics = hasImage
+    ? getPageOutsideMetrics(state)
+    : { hasLeft: false, hasRight: false, hasBottom: false, leftExtra: 0, rightExtra: 0, bottomExtra: 0 };
+  dom.stageScroll.classList.toggle("has-outside-notes", hasImage && metrics.hasRight);
+  dom.stageScroll.classList.toggle("has-outside-right", hasImage && metrics.hasRight);
+  dom.stageScroll.classList.toggle("has-outside-left", hasImage && metrics.hasLeft);
+  dom.stageScroll.classList.toggle("has-outside-bottom", hasImage && metrics.hasBottom);
+
+  // 按当前缩放后的实际图外像素宽动态设置滚动留白，彻底消除虚长滚动条与多余空白
+  if (hasImage && state.image) {
+    const scaledW = Math.round(state.image.width * (state.zoom || 1));
+    const scaledH = Math.round(state.image.height * (state.zoom || 1));
+    dom.stageScroll.style.paddingLeft = metrics.hasLeft
+      ? `${Math.round(metrics.leftExtra * scaledW + 44)}px`
+      : "";
+    dom.stageScroll.style.paddingRight = metrics.hasRight
+      ? `${Math.round(metrics.rightExtra * scaledW + 44)}px`
+      : "";
+    dom.stageScroll.style.paddingBottom = metrics.hasBottom
+      ? `${Math.round(metrics.bottomExtra * scaledH + 64)}px`
+      : "";
+  } else {
+    dom.stageScroll.style.paddingLeft = "";
+    dom.stageScroll.style.paddingRight = "";
+    dom.stageScroll.style.paddingBottom = "";
+  }
+}
+
 function applyStageZoom(state) {
   if (!state.image) return;
   const scaledW = Math.round(state.image.width * state.zoom);
@@ -1081,23 +1218,28 @@ function applyStageZoom(state) {
   dom.stageCanvas.style.height = `${scaledH}px`;
   dom.splitOriginalCanvas.style.width = `${scaledW}px`;
   dom.splitOriginalCanvas.style.height = `${scaledH}px`;
-  dom.stageScroll.classList.toggle("has-outside-notes", pageHasOutsideAnnotations(state));
+  syncStageOutsideClasses(state);
   dom.zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
   scheduleStageOverlaySync();
 }
 
 function fitCanvasToViewport() {
   if (!store.state.image) return;
+  syncStageOutsideClasses(store.state);
   store.setZoom(computeFitZoom());
-  // 存在右侧图外批注栏时，轻柔滚动让「左原图 + 右批注栏」整体居中展示
-  if (pageHasOutsideAnnotations(store.state)) {
+  // 存在左侧或右侧图外批注栏时，精准滚动让 [左批注栏] [原图] [右批注栏] 整体居中绝不被侧栏遮挡
+  const metrics = getPageOutsideMetrics(store.state);
+  if (metrics.hasLeft || metrics.hasRight) {
     requestAnimationFrame(() => {
       const sc = dom.stageScroll;
       const canvasRect = dom.stageCanvas.getBoundingClientRect();
       const scRect = sc.getBoundingClientRect();
-      const contentWidth = canvasRect.width * 1.44;
-      const desiredOffset = (scRect.width - contentWidth) / 2;
-      const targetScrollLeft = sc.scrollLeft + (canvasRect.left - scRect.left - Math.max(24, desiredOffset));
+      const leftPx = canvasRect.width * metrics.leftExtra;
+      const rightPx = canvasRect.width * metrics.rightExtra;
+      const totalContentW = leftPx + canvasRect.width + rightPx;
+      const contentLeftInClient = canvasRect.left - leftPx;
+      const desiredLeftInClient = scRect.left + Math.max(18, (scRect.width - totalContentW) / 2);
+      const targetScrollLeft = sc.scrollLeft + (contentLeftInClient - desiredLeftInClient);
       sc.scrollLeft = Math.max(0, targetScrollLeft);
       syncSplitScrollFromAnnotated();
       scheduleStageOverlaySync();
@@ -1519,6 +1661,9 @@ async function runAnalyzeRequest(file, targetPageId, batchInfo = null, { preserv
         : Date.now() - startMs;
     store.recordUsage(result.usage, elapsedMs);
     store.applyAnalysisResult(result, targetPageId, { preserveHistory });
+    if (store.getActivePage()?.id === targetPageId) {
+      fitCanvasToViewport();
+    }
 
     const count = result.annotations?.length || 0;
     const modeTitle = resolveModeDisplayTitle(result.mode);
@@ -2041,7 +2186,11 @@ async function handleSmartRelayout() {
     const result = await apiRelayoutNotes(
       image.image_id || "",
       annotations.map(({ followups: _ignore, ...rest }) => rest),
-      { preferMarginOutside: true }
+      {
+        preferMarginOutside: true,
+        imageWidth: image.width,
+        imageHeight: image.height,
+      }
     );
     if (Array.isArray(result?.annotations)) {
       const followupById = new Map(annotations.map((a) => [a.id, a.followups || []]));
@@ -2580,7 +2729,7 @@ function syncToolbarState(state) {
   dom.btnToggleArrows.classList.toggle("is-active", arrowMode === "all");
 
   dom.stageScroll.classList.toggle("can-pan", hasImage && state.activeTool === "select");
-  dom.stageScroll.classList.toggle("has-outside-notes", hasImage && pageHasOutsideAnnotations(state));
+  syncStageOutsideClasses(state);
   dom.compareBanner.classList.toggle("hidden", !hasImage || !state.compareOriginal);
 
   // V3.0 挖空自测悬浮状态条进度同步
@@ -3100,6 +3249,7 @@ store.subscribe((state, reason) => {
 
   if (reason === "annotations" || reason === "history") {
     syncPagesSidebar(state);
+    syncStageOutsideClasses(state);
   }
   if (reason !== "prefs" && reason !== "font") {
     syncInspector(state);
@@ -3130,6 +3280,16 @@ function exitSpacePanMode() {
 
 // ==================== 事件监听绑定 ====================
 function bindEvents() {
+  // V1.9.0 原图加载完成后执行 48×48 暗底兜底检测（本地导入工程/历史恢复/裁剪图也能秒开霓虹荧光笔！）
+  dom.noteImage.addEventListener("load", () => {
+    const activePage = store.getActivePage();
+    if (!activePage || !dom.noteImage.naturalWidth) return;
+    const detectedDark = detectDarkBackgroundFromImage(dom.noteImage);
+    if (detectedDark !== Boolean(activePage.isDarkBg)) {
+      store.setPageDarkBg(activePage.id, detectedDark);
+    }
+  });
+
   // 上传与多页追加
   dom.btnUpload.addEventListener("click", () => dom.fileInput.click());
   dom.btnDropzoneUpload.addEventListener("click", (evt) => {
@@ -4656,8 +4816,8 @@ function bindEvents() {
           (ann) => {
             const nextBox = {
               ...ann.box,
-              x: clamp(ann.box.x + dx, -0.55, 1.62),
-              y: clamp(ann.box.y + dy, -0.1, 1.08),
+              x: clamp(ann.box.x + dx, -0.72, 1.75),
+              y: clamp(ann.box.y + dy, -0.25, 2.45),
             };
             const nextStrokes = rebuildArrowStrokes(ann.strokes, nextBox, ann.anchor, ann.id);
             return { box: nextBox, strokes: nextStrokes };
@@ -4668,8 +4828,8 @@ function bindEvents() {
         const selected = selectedList[0];
         const nextBox = {
           ...selected.box,
-          x: clamp(selected.box.x + dx, -0.55, 1.62),
-          y: clamp(selected.box.y + dy, -0.1, 1.08),
+          x: clamp(selected.box.x + dx, -0.72, 1.75),
+          y: clamp(selected.box.y + dy, -0.25, 2.45),
         };
         const nextStrokes = rebuildArrowStrokes(
           selected.strokes,

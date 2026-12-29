@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ import numpy as np
 import app.config as app_config
 from app.config import CATEGORY_META
 from app.core.models import AnnotationItem, ImageAnalysis, Rect
+from app.services.ocr_service import OcrLine, OcrWord
 
 VALID_CATEGORIES = ("correction", "supplement", "encouragement", "inspiration")
 VALID_MARK_TYPES = ("circle", "underline", "wavy", "check", "bracket")
@@ -642,6 +644,404 @@ def calibrate_anchor_by_line_text(
     return calibrated_anchor, calibrated_cloze
 
 
+_SINGLE_LINE_BRACKET_FALLBACK: dict[str, str] = {
+    "correction": "circle",
+    "supplement": "underline",
+    "inspiration": "wavy",
+    "encouragement": "underline",
+}
+
+
+def map_local_ocr_lines_to_page(
+    local_lines: list[OcrLine],
+    crop_box: Rect,
+) -> list[OcrLine]:
+    """将局部裁剪子图上提取的 OCR 行与词矩形精准映射回整页归一化坐标系。"""
+    if not local_lines:
+        return []
+    norm_crop = normalize_crop_box(crop_box)
+    mapped: list[OcrLine] = []
+    for ln in local_lines:
+        page_words: list[OcrWord] = []
+        for w in ln.words:
+            px = norm_crop.x + w.rect.x * norm_crop.w
+            py = norm_crop.y + w.rect.y * norm_crop.h
+            pw = max(0.002, w.rect.w * norm_crop.w)
+            ph = max(0.004, w.rect.h * norm_crop.h)
+            page_words.append(
+                OcrWord(
+                    text=w.text,
+                    rect=Rect(round(px, 4), round(py, 4), round(pw, 4), round(ph, 4)),
+                )
+            )
+        lx = norm_crop.x + ln.rect.x * norm_crop.w
+        ly = norm_crop.y + ln.rect.y * norm_crop.h
+        lw = max(0.004, ln.rect.w * norm_crop.w)
+        lh = max(0.006, ln.rect.h * norm_crop.h)
+        mapped.append(
+            OcrLine(
+                index=ln.index,
+                text=ln.text,
+                rect=Rect(round(lx, 4), round(ly, 4), round(lw, 4), round(lh, 4)),
+                words=page_words,
+            )
+        )
+    return mapped
+
+
+def format_ocr_lines_prompt_block(ocr_lines: list[OcrLine] | None, max_lines: int = 45) -> str:
+    """将本地高精度 OCR 行列表格式化为供多模态模型精准锁行的编号文本参考块。"""
+    if not ocr_lines:
+        return ""
+    rows = [f"L{ln.index}: {ln.text}" for ln in ocr_lines[:max_lines] if ln.text.strip()]
+    if not rows:
+        return ""
+    return (
+        "\n【本地高精度 OCR 提取的页面文本行（行号精确对应图片从上到下）】\n"
+        + "\n".join(rows)
+        + "\n"
+    )
+
+
+def _normalize_ocr_token(raw: str) -> str:
+    """将英文词或中文字符归一化为小写无首尾标点形式。"""
+    return re.sub(r"^[^A-Za-z0-9\u4e00-\u9fff]+|[^A-Za-z0-9\u4e00-\u9fff]+$", "", (raw or "").strip().lower())
+
+
+def _tokenize_quote_for_ocr(text: str) -> list[str]:
+    """将待匹配短语拆为适合 OCR 匹配的词元列表（英文按单词，中文按单字）。"""
+    tokens: list[str] = []
+    for match in re.finditer(r"[A-Za-z0-9']+|\d+|[\u4e00-\u9fff]", (text or "").lower()):
+        tok = match.group(0).strip("'")
+        if tok:
+            tokens.append(tok)
+    return tokens
+
+
+def _word_similarity(a: str, b: str) -> float:
+    """计算两个归一化词元之间的相似度（容忍 OCR 偶发单字母误识）。"""
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    if len(a) <= 2 or len(b) <= 2:
+        # 极短词（如 it / is / go / up / of）防止误把不同两字母词当同类
+        if a in b or b in a:
+            return 0.72 if abs(len(a) - len(b)) <= 1 else 0.35
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _expand_ocr_line_units(line: OcrLine) -> list[tuple[str, Rect]]:
+    """把 OcrLine.words 展开为可逐词/逐字匹配的 (norm_token, rect) 序列，兼容中英混排。"""
+    units: list[tuple[str, Rect]] = []
+    for w in line.words:
+        sub_tokens = _tokenize_quote_for_ocr(w.text)
+        if not sub_tokens:
+            continue
+        if len(sub_tokens) == 1:
+            units.append((sub_tokens[0], w.rect))
+            continue
+        # 若一个 OcrWord 包含多个汉字或标点黏连词，按视觉宽比例切分近似子框
+        prefix = _build_visual_prefix_widths("".join(sub_tokens))
+        total = max(1e-6, prefix[-1])
+        pos = 0
+        for st in sub_tokens:
+            s_r = prefix[pos] / total
+            e_r = prefix[pos + len(st)] / total
+            pos += len(st)
+            sub_rect = Rect(
+                round(w.rect.x + s_r * w.rect.w, 4),
+                w.rect.y,
+                round(max(0.002, (e_r - s_r) * w.rect.w), 4),
+                w.rect.h,
+            )
+            units.append((st, sub_rect))
+    return units
+
+
+def _match_quote_in_ocr_line(
+    line: OcrLine,
+    quote_tokens: list[str],
+    prefer_cx: float | None = None,
+) -> tuple[float, Rect] | None:
+    """在单条 OcrLine 内搜索与 quote_tokens 最佳匹配的连续词窗口，返回 (score, union_rect)。"""
+    if not quote_tokens or not line.words:
+        return None
+    units = _expand_ocr_line_units(line)
+    if not units:
+        return None
+
+    m = len(quote_tokens)
+    u_len = len(units)
+    best_score = 0.0
+    best_rect: Rect | None = None
+
+    min_win = max(1, m - 1) if m >= 3 else m
+    max_win = min(u_len, m + 1)
+
+    for win in range(min_win, max_win + 1):
+        for s in range(0, u_len - win + 1):
+            window = units[s : s + win]
+            win_tokens = [tok for tok, _ in window]
+
+            # 1. 有序贪心对齐计算词元平均相似度 + 覆盖率
+            matched_sims: list[float] = []
+            used_j = -1
+            for qt in quote_tokens:
+                best_j = -1
+                best_sim = 0.0
+                for j in range(used_j + 1, win):
+                    sim = _word_similarity(qt, win_tokens[j])
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_j = j
+                if best_j != -1 and best_sim >= 0.60:
+                    matched_sims.append(best_sim)
+                    used_j = best_j
+                else:
+                    matched_sims.append(0.0)
+
+            avg_sim = sum(matched_sims) / float(m)
+            hit_ratio = sum(1 for v in matched_sims if v >= 0.65) / float(m)
+            # 2. 拼接整体字符串相似度作为辅助校验，抑制跨词错拼
+            seq_sim = difflib.SequenceMatcher(
+                None, " ".join(quote_tokens), " ".join(win_tokens)
+            ).ratio()
+            length_pen = abs(win - m) * 0.06
+            score = avg_sim * 0.55 + hit_ratio * 0.25 + seq_sim * 0.20 - length_pen
+
+            # 若整词完全一致，确保满分
+            if win_tokens == quote_tokens:
+                score = 1.0
+
+            if score < 0.55:
+                continue
+
+            rx0 = min(r.x for _, r in window)
+            ry0 = min(r.y for _, r in window)
+            rx1 = max(r.x2 for _, r in window)
+            ry1 = max(r.y2 for _, r in window)
+            rect = Rect(
+                round(rx0, 4),
+                round(ry0, 4),
+                round(max(0.006, rx1 - rx0), 4),
+                round(max(0.008, ry1 - ry0), 4),
+            )
+            # 同分时略偏好靠近原模型中心的位置（处理同一行重复出现的相同词）
+            tie_bonus = 0.0
+            if prefer_cx is not None:
+                tie_bonus = max(0.0, 0.025 * (1.0 - min(1.0, abs(rect.cx - prefer_cx) * 2.0)))
+
+            if score + tie_bonus > best_score:
+                best_score = score + tie_bonus
+                best_rect = rect
+
+    if best_rect is None:
+        return None
+    return (min(1.0, best_score), best_rect)
+
+
+def _extract_core_cloze_tokens(cloze_quote: str, quote: str) -> list[str]:
+    """提取用于词级挖空的 1~2 个核心词元。"""
+    cq_tokens = _tokenize_quote_for_ocr(cloze_quote)
+    if cq_tokens:
+        return cq_tokens[:3]
+    q_tokens = _tokenize_quote_for_ocr(quote)
+    if len(q_tokens) <= 2:
+        return q_tokens
+    # 去掉常见虚词保留最核心的 2 个实词
+    stop_words = {"the", "a", "an", "of", "to", "in", "on", "at", "and", "or", "but", "for"}
+    content = [t for t in q_tokens if t not in stop_words]
+    return (content or q_tokens)[-2:]
+
+
+def ground_annotation_anchor(
+    anchor: Rect,
+    line_text: str,
+    quote: str,
+    cloze_quote: str = "",
+    line_index: int | None = None,
+    ocr_lines: list[OcrLine] | None = None,
+    image_bytes: bytes | None = None,
+    ink_grid: list[list[float]] | None = None,
+    paper_bounds: Rect | None = None,
+    *,
+    analysis: ImageAnalysis | None = None,
+    cloze_box: Rect | None = None,
+    gray_context: tuple[np.ndarray, bool] | None = None,
+) -> tuple[Rect, Rect | None]:
+    """V1.9.0 三层终极精准锚定引擎（Layer 1 词级 OCR -> Layer 2 行级 OCR -> Layer 3 像素投影兜底）。"""
+    cleaned_line = sanitize_line_text(line_text)
+    cleaned_quote = sanitize_quote(quote)
+    cleaned_cloze_q = sanitize_quote(cloze_quote, max_len=28)
+
+    parsed_line_idx: int | None = None
+    if line_index is not None and not isinstance(line_index, bool):
+        try:
+            idx_val = int(line_index)
+            if idx_val >= 0:
+                parsed_line_idx = idx_val
+        except (TypeError, ValueError):
+            parsed_line_idx = None
+
+    # ── Layer 1：词级 OCR 精准匹配（100% 锁行锁词，杜绝串行与偏词）──
+    if ocr_lines and cleaned_quote:
+        quote_tokens = _tokenize_quote_for_ocr(cleaned_quote)
+        if quote_tokens:
+            best_total = 0.0
+            best_raw_score = 0.0
+            best_line: OcrLine | None = None
+            best_union: Rect | None = None
+
+            for ln in ocr_lines:
+                matched = _match_quote_in_ocr_line(ln, quote_tokens, prefer_cx=anchor.cx)
+                if matched is None:
+                    continue
+                raw_score, union_rect = matched
+                bonus = 0.0
+                if parsed_line_idx is not None:
+                    if ln.index == parsed_line_idx:
+                        bonus += 0.14
+                    elif abs(ln.index - parsed_line_idx) == 1:
+                        bonus += 0.06
+                # 若整行文本也与 line_text 吻合，额外给高置信加分（完美区分多行重复短语）
+                if cleaned_line:
+                    line_sim = difflib.SequenceMatcher(
+                        None, cleaned_line.lower(), ln.text.lower()
+                    ).ratio()
+                    if line_sim >= 0.55:
+                        bonus += 0.12 * line_sim
+                # 轻度参考原模型纵坐标距离，打破完全同句重复的平局
+                y_dist = abs(ln.rect.cy - anchor.cy)
+                if y_dist <= 0.12:
+                    bonus += 0.04 * (1.0 - y_dist / 0.12)
+
+                total = raw_score + bonus
+                if total > best_total:
+                    best_total = total
+                    best_raw_score = raw_score
+                    best_line = ln
+                    best_union = union_rect
+
+            if best_line is not None and best_union is not None and best_raw_score >= 0.62:
+                pad_x = max(0.008, min(0.018, best_union.w * 0.08))
+                pad_y = max(0.004, best_union.h * 0.14)
+                grounded_anchor = Rect(
+                    best_union.x - pad_x,
+                    best_union.y - pad_y,
+                    best_union.w + 2.0 * pad_x,
+                    best_union.h + 2.0 * pad_y,
+                ).clamped(0.01)
+
+                # 同步在命中行做词级 OCR 匹配直出精准紧凑 cloze_box
+                grounded_cloze: Rect | None = None
+                cloze_tokens = _extract_core_cloze_tokens(cleaned_cloze_q, cleaned_quote)
+                if cloze_tokens:
+                    c_match = _match_quote_in_ocr_line(
+                        best_line, cloze_tokens, prefer_cx=best_union.cx
+                    )
+                    if c_match is not None and c_match[0] >= 0.62:
+                        cr = c_match[1]
+                        grounded_cloze = Rect(
+                            cr.x - 0.004,
+                            cr.y - 0.003,
+                            min(0.22, cr.w + 0.008),
+                            min(0.055, cr.h + 0.006),
+                        ).clamped(0.01)
+                if grounded_cloze is None:
+                    grounded_cloze = derive_compact_cloze_box(grounded_anchor)
+                return grounded_anchor, grounded_cloze
+
+    # ── Layer 2：行级 OCR 精准锁行 + 字符视觉宽比例定 X ──
+    if ocr_lines:
+        target_ocr_line: OcrLine | None = None
+        if cleaned_line:
+            best_lsim = 0.0
+            for ln in ocr_lines:
+                lsim = difflib.SequenceMatcher(
+                    None, cleaned_line.lower(), ln.text.lower()
+                ).ratio()
+                if parsed_line_idx is not None and ln.index == parsed_line_idx:
+                    lsim += 0.10
+                if lsim > best_lsim:
+                    best_lsim = lsim
+                    target_ocr_line = ln
+            if best_lsim < 0.55:
+                target_ocr_line = None
+
+        if target_ocr_line is None and parsed_line_idx is not None:
+            for ln in ocr_lines:
+                if ln.index == parsed_line_idx:
+                    target_ocr_line = ln
+                    break
+
+        if target_ocr_line is not None:
+            line_r = target_ocr_line.rect
+            ref_text = target_ocr_line.text or cleaned_line
+            ratio = (
+                _locate_substring_visual_ratio(
+                    ref_text,
+                    cleaned_quote,
+                    prefer_ratio=max(0.0, min(1.0, (anchor.cx - line_r.x) / max(1e-6, line_r.w))),
+                )
+                if cleaned_quote
+                else None
+            )
+            if ratio is not None:
+                r0, r1 = ratio
+                cx0 = line_r.x + r0 * line_r.w
+                cx1 = line_r.x + r1 * line_r.w
+                pad_x = max(0.012, min(0.024, (cx1 - cx0) * 0.14))
+                pad_y = max(0.004, line_r.h * 0.14)
+                grounded_anchor = Rect(
+                    max(line_r.x - 0.01, cx0 - pad_x),
+                    line_r.y - pad_y,
+                    max(0.035, min(line_r.x2 + 0.01, cx1 + pad_x) - max(line_r.x - 0.01, cx0 - pad_x)),
+                    line_r.h + 2.0 * pad_y,
+                ).clamped(0.01)
+
+                cloze_target = cleaned_cloze_q or cleaned_quote
+                c_ratio = _locate_substring_visual_ratio(
+                    ref_text, cloze_target, prefer_ratio=0.5 * (r0 + r1)
+                )
+                if c_ratio is not None:
+                    ccx0 = max(0.01, line_r.x + c_ratio[0] * line_r.w - 0.006)
+                    ccx1 = min(0.99, line_r.x + c_ratio[1] * line_r.w + 0.006)
+                    grounded_cloze = Rect(
+                        ccx0,
+                        line_r.y,
+                        max(0.035, min(0.22, ccx1 - ccx0)),
+                        min(0.052, line_r.h),
+                    ).clamped(0.01)
+                else:
+                    grounded_cloze = derive_compact_cloze_box(grounded_anchor)
+                return grounded_anchor, grounded_cloze
+
+            # 至少用精确 OCR 行锁死 y 坐标，避免上下串行
+            anchor = Rect(anchor.x, line_r.y, anchor.w, max(anchor.h, line_r.h)).clamped(0.01)
+
+    # ── Layer 3：无 OCR 命中时无缝回退 V1.8.1 像素投影校准 ──
+    fallback_analysis = analysis or ImageAnalysis(
+        image_id="ocr-fallback",
+        width=1000,
+        height=1000,
+        ink_grid=ink_grid or [],
+        content_regions=[],
+        paper_bounds=paper_bounds,
+    )
+    return calibrate_anchor_by_line_text(
+        anchor,
+        cleaned_line,
+        cleaned_quote,
+        fallback_analysis,
+        image_bytes=image_bytes,
+        cloze_quote=cleaned_cloze_q,
+        cloze_box=cloze_box,
+        gray_context=gray_context,
+    )
+
+
 _DEFAULT_CLOZE_HINT_BY_CATEGORY: dict[str, str] = {
     "correction": "易错词",
     "supplement": "核心表达",
@@ -702,31 +1102,36 @@ def avoid_existing_outside_boxes(
     adjusted: list[AnnotationItem] = []
     for item in new_items:
         box = item.box
-        if box.x < 0.98 or not any(_overlaps(box, ob, min_gap * 0.5) for ob in occupied):
+        is_outside = box.x >= 0.98 or box.x2 <= 0.02
+        if (not is_outside) or not any(_overlaps(box, ob, min_gap * 0.5) for ob in occupied):
             occupied.append(box)
             adjusted.append(item)
             continue
 
-        # 围绕原期望 y 上下交替寻找最近无重叠空位
+        # 围绕原期望 y 上下交替寻找最近无重叠空位（支持左右双侧与底部自然延伸）
         placed_box = box
         found = False
-        for step in range(1, 36):
+        for step in range(1, 56):
             for sign in (1.0, -1.0):
-                ny = box.y + sign * step * 0.026
-                if ny < -0.10 or ny + box.h > 1.10:
+                ny = box.y + sign * step * 0.030
+                if ny < -0.18 or ny + box.h > 2.35:
                     continue
                 cand = Rect(box.x, round(ny, 4), box.w, box.h)
                 if not any(_overlaps(cand, ob, min_gap * 0.5) for ob in occupied):
-                    placed_box = cand.clamped_canvas()
+                    placed_box = cand
                     found = True
                     break
             if found:
                 break
         if not found:
-            max_y2 = max((ob.y2 for ob in occupied if ob.x >= 0.95), default=0.05)
+            same_side = [
+                ob for ob in occupied
+                if (ob.x >= 0.95 if box.x >= 0.98 else ob.x2 <= 0.05)
+            ]
+            max_y2 = max((ob.y2 for ob in same_side), default=0.05)
             placed_box = Rect(
-                box.x, round(min(1.10 - box.h, max_y2 + min_gap), 4), box.w, box.h
-            ).clamped_canvas()
+                box.x, round(min(2.35 - box.h, max_y2 + min_gap), 4), box.w, box.h
+            )
 
         occupied.append(placed_box)
         adjusted.append(_replace(item, box=placed_box))
@@ -949,8 +1354,9 @@ def build_draft_annotations_from_raw(
     max_items: int = 6,
     id_prefix: str = "ann",
     image_bytes: bytes | None = None,
+    ocr_lines: list[OcrLine] | None = None,
 ) -> list[AnnotationItem]:
-    """将模型返回的原始批注列表规范化为 AnnotationItem 草稿列表，并自动执行行内精准锚点校准。"""
+    """将模型返回的原始批注列表规范化为 AnnotationItem 草稿列表，并执行三层 OCR 精准锚定与去丑规则。"""
     seed_src = f"{analysis.image_id or 'inkmate'}:{source}:{id_prefix}"
     seed_int = int.from_bytes(hashlib.sha256(seed_src.encode("utf-8")).digest()[:8], "big")
     rng = random.Random(seed_int)
@@ -990,14 +1396,20 @@ def build_draft_annotations_from_raw(
         line_text = sanitize_line_text(raw.get("line_text"))
         quote = sanitize_quote(raw.get("quote"))
         cloze_quote = sanitize_quote(raw.get("cloze_quote"), max_len=28)
+        raw_line_index = raw.get("line_index")
 
-        # V1.8.1 行内文字比例反推精准校准（彻底消除长句偏左错圈）
-        anchor, cloze_rect = calibrate_anchor_by_line_text(
-            anchor,
-            line_text,
-            quote,
-            analysis,
+        # V1.9.0 三层终极精准锚定（词级 OCR -> 行级 OCR -> 像素投影兜底）
+        anchor, cloze_rect = ground_annotation_anchor(
+            anchor=anchor,
+            line_text=line_text,
+            quote=quote,
             cloze_quote=cloze_quote,
+            line_index=raw_line_index,
+            ocr_lines=ocr_lines,
+            image_bytes=image_bytes,
+            ink_grid=analysis.ink_grid,
+            paper_bounds=analysis.paper_bounds,
+            analysis=analysis,
             cloze_box=cloze_rect,
             gray_context=gray_context,
         )
@@ -1010,6 +1422,9 @@ def build_draft_annotations_from_raw(
         mark_type = str(raw.get("mark_type", "")).strip().lower()
         if mark_type not in VALID_MARK_TYPES:
             mark_type = str(meta["default_mark"])
+        # 视觉去丑规则：单行短语（anchor.h < 0.075）禁用竖向 bracket 括号，自动替换为最自然单行标记
+        if mark_type == "bracket" and anchor.h < 0.075:
+            mark_type = _SINGLE_LINE_BRACKET_FALLBACK.get(category, "underline")
 
         rotation = round(rng.uniform(-2.0, 2.0), 2)
         if id_prefix == "reg":
@@ -1018,9 +1433,9 @@ def build_draft_annotations_from_raw(
             item_id = f"{id_prefix}-{len(draft_items) + 1}"
 
         init_box = Rect(
-            x=1.045,
+            x=1.032,
             y=anchor.y,
-            w=0.35,
+            w=0.345,
             h=0.068,
         ).clamped_canvas()
 
@@ -1054,11 +1469,13 @@ def build_vision_prompt(
     subject: str = "general",
     style: str = "gentle",
     custom_hint: str = "",
+    ocr_lines: list[OcrLine] | None = None,
 ) -> str:
-    """构造结合学科预设、批注风格与学生特别关注的整页视觉批注提示词。"""
+    """构造结合学科预设、批注风格、本地高精度 OCR 行号与学生特别关注的整页视觉批注提示词。"""
     _, subject_meta = get_subject_preset(subject)
     _, style_meta = get_style_preset(style)
     cleaned_hint = sanitize_custom_hint(custom_hint)
+    ocr_block = format_ocr_lines_prompt_block(ocr_lines)
 
     paper_hint = ""
     if paper_bounds is not None:
@@ -1080,18 +1497,20 @@ def build_vision_prompt(
         )
 
     return (
-        "你是「墨伴 InkMate」学习批注助手。请阅读笔记图（支持白纸黑字与黑底白字截图），输出 4~6 条精炼中文批注 JSON。\n"
+        "你是「墨伴 InkMate」学习批注助手。请结合高清图片和下方 OCR 行号（支持白纸黑字与黑底白字截图），输出 4~6 条精炼中文批注 JSON。\n"
         f"【学科（{subject_meta['label']}）】{subject_meta['prompt_focus']}\n"
         f"【风格（{style_meta['label']}）】{style_meta['prompt_tone']}"
-        f"{custom_hint_block}\n"
+        f"{custom_hint_block}"
+        f"{ocr_block}\n"
         "【核心规范】\n"
         "1. 尽量覆盖四色：correction(红纠错)/supplement(蓝补充)/encouragement(绿鼓励)/inspiration(紫启发)，text 限 12~32 汉字。\n"
-        "2. 精准对齐（先 line_text 再 quote 再 box_2d）：\n"
-        "   - 先从左到右逐字完整抄录该批注所在的整行原文 line_text（绝不省略前后词）；\n"
-        "   - 再从该行摘出包含问题词及紧邻 1 个上下文词的精确短语 quote（如 \"also go up\"、\", what was\"）；\n"
-        "   - 再输出紧贴该 quote 的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数），原则是宁可略宽/线画长一点，绝不偏到前面的词而漏圈问题词，严禁框选桌面或打孔。\n"
-        "3. 词级精准挖空：鼓励填写核心挖空词 cloze_quote、词级 cloze_box_2d [ymin,xmin,ymax,xmax]（仅框住最核心的 1~2 个关键词/可替换词/易错词，绝不盖整行！）与 cloze_hint（<=8 字，如 \"可替换词\"/\"易错时态\"/\"核心公式\"）。\n"
-        "4. mark_type 仅限 circle/underline/wavy/check/bracket；附 1~2 个简短标签 tags（<=10 字）与顶层 page_summary（<=18 字）。\n"
+        "2. 精准锁行锁词（必填 line_index、line_text、quote 与 box_2d）：\n"
+        "   - 若目标文字在上方 OCR 行中，必填对应行号整数 line_index（如 0、1、2；非 OCR 行填 -1）；\n"
+        "   - 完整抄录整行原文 line_text（绝不省略前后词）；\n"
+        "   - 从该行精准摘出要圈画的问题短语 quote（如 \"was most popular museum\" / \"it go up\" / \"stay same\" / \"It is increase\" / \"what was similar\"）；\n"
+        "   - 再输出紧贴该 quote 的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数，宁可略宽绝不偏漏，严禁框选桌面或打孔）。\n"
+        "3. 词级精准挖空：填写核心挖空词 cloze_quote（1~2 词）、词级 cloze_box_2d（仅框住核心词，绝不盖整行！）与 cloze_hint（<=8 字）。\n"
+        "4. mark_type 仅限 circle/underline/wavy/check/bracket（单行短语请优先用 circle/underline/wavy，仅跨多行整段才用 bracket）；附 1~2 个简短标签 tags（<=10 字）与顶层 page_summary（<=18 字）。\n"
         "5. 仅输出纯 JSON：{\"page_summary\":\"...\",\"annotations\":[...]}，无额外文字。"
         f"{paper_hint}"
     )
@@ -1101,24 +1520,27 @@ def build_region_vision_prompt(
     subject: str = "general",
     style: str = "gentle",
     custom_hint: str = "",
+    ocr_lines: list[OcrLine] | None = None,
 ) -> str:
     """构造面向局部放大裁剪子图的精简高准「框选精批」提示词（2~3 条深度批注）。"""
     _, subject_meta = get_subject_preset(subject)
     _, style_meta = get_style_preset(style)
     cleaned_hint = sanitize_custom_hint(custom_hint)
+    ocr_block = format_ocr_lines_prompt_block(ocr_lines, max_lines=25)
 
     custom_hint_block = ""
     if cleaned_hint:
         custom_hint_block = f"\n【学生特别关注】{cleaned_hint}"
 
     return (
-        "你是「墨伴 InkMate」。这是学生框选放大的笔记局部图，请输出 2~3 条深度中文精批 JSON。\n"
+        "你是「墨伴 InkMate」。这是学生框选放大的笔记局部图，请结合图片与下方局部 OCR 行号输出 2~3 条深度中文精批 JSON。\n"
         f"【学科（{subject_meta['label']}）】{subject_meta['prompt_focus']}\n"
         f"【风格（{style_meta['label']}）】{style_meta['prompt_tone']}"
-        f"{custom_hint_block}\n"
+        f"{custom_hint_block}"
+        f"{ocr_block}\n"
         "【规范】\n"
         "1. 优先给出 correction(红纠错) 与 supplement(蓝补充)/inspiration(紫启发)，text 限 14~34 汉字。\n"
-        "2. 每条先逐字抄录该行完整原文 line_text，再摘出包含问题词及紧邻 1 词的精确短语 quote，再输出当前局部图坐标系下的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数，宁可略宽绝不偏漏）。\n"
+        "2. 每条必填 line_index（对应上方局部 OCR 行号，无则填 -1）、整行原文 line_text、精确问题短语 quote 与当前局部图坐标系下的 box_2d [ymin,xmin,ymax,xmax]（0~1000 整数）。\n"
         "3. 填写核心挖空词 cloze_quote、词级挖空 cloze_box_2d（仅框核心 1~2 词）与 cloze_hint（<=8 字）、mark_type 与 tags。\n"
         "4. 仅输出纯 JSON：{\"annotations\":[...]}，无额外文字。"
     )

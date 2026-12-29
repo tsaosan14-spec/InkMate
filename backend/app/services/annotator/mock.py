@@ -544,6 +544,8 @@ class MockAnnotator(BaseAnnotator):
             draft_items,
             analysis.ink_grid,
             paper_bounds=analysis.paper_bounds,
+            image_width=analysis.width,
+            image_height=analysis.height,
         )
         return [
             replace(
@@ -650,6 +652,8 @@ class MockAnnotator(BaseAnnotator):
             draft_items,
             occupied_grid,
             paper_bounds=analysis.paper_bounds,
+            image_width=analysis.width,
+            image_height=analysis.height,
         )
         laid_out = avoid_existing_outside_boxes(laid_out, existing_annotations)
         return [

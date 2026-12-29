@@ -24,6 +24,8 @@ import {
   getFontFamilyByPreset,
   isAnnotationOutsideImage,
   normalizeArrowMode,
+  resolveHighlighterStyle,
+  resolveMarkStrokeColor,
 } from "./state.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -543,7 +545,7 @@ function pickConnectionEndpoints(box, anchor) {
     return { start, end, dist: Math.hypot(end[0] - start[0], end[1] - start[1]) };
   }
   // 图外左侧批注：从文字块右缘指向原图锚点左缘
-  if (box.x + box.w <= 0.02) {
+  if (box.x + box.w <= 0.02 || box.x < -0.02) {
     const start = [box.x + box.w + 0.008, bcy];
     const end = [anchor.x - 0.006, acy];
     return { start, end, dist: Math.hypot(end[0] - start[0], end[1] - start[1]) };
@@ -612,7 +614,7 @@ export function buildLocalArrowStrokes(box, anchor, seed = "arrow") {
     const jitter = i === 0 || i === steps ? 0 : (rand() - 0.5) * 0.0016;
     const x = inv * inv * start[0] + 2 * inv * t * ctrlX + t * t * end[0] + nx * jitter;
     const y = inv * inv * start[1] + 2 * inv * t * ctrlY + t * t * end[1] + ny * jitter;
-    shaftPoints.push([clamp(x, -0.65, 1.75), clamp(y, -0.15, 1.15)]);
+    shaftPoints.push([clamp(x, -0.8, 1.88), clamp(y, -0.32, 2.55)]);
   }
 
   const prev = shaftPoints[shaftPoints.length - 2];
@@ -622,12 +624,12 @@ export function buildLocalArrowStrokes(box, anchor, seed = "arrow") {
   const spread = 0.5;
 
   const leftWing = [
-    clamp(tip[0] - headLen * Math.cos(angle - spread), -0.65, 1.75),
-    clamp(tip[1] - headLen * Math.sin(angle - spread), -0.15, 1.15),
+    clamp(tip[0] - headLen * Math.cos(angle - spread), -0.8, 1.88),
+    clamp(tip[1] - headLen * Math.sin(angle - spread), -0.32, 2.55),
   ];
   const rightWing = [
-    clamp(tip[0] - headLen * Math.cos(angle + spread), -0.65, 1.75),
-    clamp(tip[1] - headLen * Math.sin(angle + spread), -0.15, 1.15),
+    clamp(tip[0] - headLen * Math.cos(angle + spread), -0.8, 1.88),
+    clamp(tip[1] - headLen * Math.sin(angle + spread), -0.32, 2.55),
   ];
 
   return [
@@ -822,8 +824,10 @@ export class AnnotationRenderer {
     this.revealedClozeSet = new Set();
     this.activeTool = "select"; // select | region | crop | pen | highlighter | eraser
     this.drawCategory = "correction";
+    this.drawColorKey = "correction"; // V1.9.0 支持经典荧光黄 yellow
     this.drawWidthLevel = "medium"; // V1.6.0 自由笔 3 档粗细
     this.drawColor = "#C81E24";
+    this.isDarkBg = false; // V1.9.0 暗底自动感知（驱动霓虹荧光笔与暗底亮墨色）
     this.isPanning = false;
     this.lastState = null;
     this.selectedIds = new Set(); // V1.5.0 当前选中 ID 集合（兼容单选与多选）
@@ -854,9 +858,11 @@ export class AnnotationRenderer {
       this.activeTool = nextTool;
     }
     this.drawCategory = state.drawCategory || "correction";
+    this.drawColorKey = state.drawColorKey || this.drawCategory;
     this.drawWidthLevel = DRAW_WIDTH_LEVELS[state.drawWidthLevel] ? state.drawWidthLevel : "medium";
     const catMeta = state.categories?.[this.drawCategory];
-    this.drawColor = catMeta?.color || "#C81E24";
+    this.drawColor =
+      this.drawColorKey === "yellow" ? "#EAB308" : catMeta?.color || "#C81E24";
     this._updateSvgModeClasses();
   }
 
@@ -1180,6 +1186,66 @@ export class AnnotationRenderer {
     return { x: local.x, y: local.y };
   }
 
+  /**
+   * V1.9.0 前端真像素级图外防碰撞护盾：
+   * 用 layoutWrappedText 精确测量每条可见图外批注的真实像素高度，分别对左栏与右栏自上而下推挤，
+   * 保证无论图多扁、连点几次 A+、换字体或改长文字，左右图外批注 100% 物理零重叠！
+   */
+  _resolveOutsideCollisions(state, scale) {
+    const anns = Array.isArray(state?.annotations) ? state.annotations : [];
+    if (anns.length < 2 || state.compareOriginal) return;
+
+    const minGapPx = Math.max(14, 15 * scale);
+    const leftCol = [];
+    const rightCol = [];
+
+    for (const ann of anns) {
+      if (!ann || ann.visible === false) continue;
+      if (state.visibleLayers?.[ann.category] === false) continue;
+      const bx = Number(ann.box?.x ?? 0);
+      const bw = Number(ann.box?.w ?? 0.25);
+      if (bx >= 0.96) {
+        rightCol.push(ann);
+      } else if (bx + bw <= 0.04 || bx < -0.02) {
+        leftCol.push(ann);
+      }
+    }
+
+    const resolveColumn = (colAnns) => {
+      if (colAnns.length < 2) return;
+      colAnns.sort((a, b) => a.box.y - b.box.y);
+
+      let prevBottomPx = -Infinity;
+      for (const ann of colAnns) {
+        const layout = layoutWrappedText(ann, this.width, this.height, this.fontFamily);
+        let topPx = ann.box.y * this.height;
+        const realNormH = clamp(layout.boxH / this.height, 0.025, 1.35);
+        let moved = false;
+
+        if (prevBottomPx > -Infinity && topPx < prevBottomPx + minGapPx) {
+          topPx = prevBottomPx + minGapPx;
+          const nextY = clamp(topPx / this.height, -0.25, 2.45);
+          if (Math.abs(nextY - ann.box.y) > 1e-4) {
+            ann.box.y = nextY;
+            moved = true;
+          }
+          topPx = ann.box.y * this.height;
+        }
+
+        if (Math.abs(realNormH - ann.box.h) > 0.005) {
+          ann.box.h = realNormH;
+        }
+        if (moved) {
+          ann.strokes = rebuildArrowStrokes(ann.strokes, ann.box, ann.anchor, ann.id);
+        }
+        prevBottomPx = topPx + layout.boxH;
+      }
+    };
+
+    resolveColumn(rightCol);
+    resolveColumn(leftCol);
+  }
+
   /** 完整同步渲染全部四色图层（批注 + 自由手绘笔迹） */
   render(state) {
     if (!state.image) return;
@@ -1188,6 +1254,7 @@ export class AnnotationRenderer {
 
     this.width = state.image.width || 1000;
     this.height = state.image.height || 1000;
+    this.isDarkBg = Boolean(state.image.isDarkBg);
     this.fontFamily = getFontFamilyByPreset(state.fontPreset);
     this.showArrows = Boolean(state.showArrows);
     this.arrowMode = normalizeArrowMode(state.arrowMode, this.showArrows);
@@ -1207,6 +1274,8 @@ export class AnnotationRenderer {
     layers._overlay.replaceChildren();
 
     const scale = getRenderScale(this.width, this.height);
+    // V1.9.0 绘制前先执行真像素防碰撞护盾，确保左右图外批注物理 100% 零重叠
+    this._resolveOutsideCollisions(state, scale);
 
     // 1. 先在各色图层绘制自由手绘荧光笔与钢笔笔迹
     const freehandList = Array.isArray(state.freehandStrokes) ? state.freehandStrokes : [];
@@ -1329,22 +1398,28 @@ export class AnnotationRenderer {
     return g;
   }
 
-  /** 构建单条自由手绘笔迹节点（钢笔走笔锋多边形，荧光笔走半透明宽平路径） */
+  /** 构建单条自由手绘笔迹节点（V1.9.0 暗底自动切霓虹荧光笔 screen 滤色 + 暗底亮墨钢笔） */
   _buildFreehandElement(fh, scale) {
     if (!Array.isArray(fh.points) || fh.points.length < 2) return null;
     if (fh.tool === "highlighter") {
       const d = pointsToSmoothPath(fh.points, this.width, this.height);
       if (!d) return null;
-      return createSvgEl("path", {
-        class: "freehand-stroke-item freehand-highlighter-path",
+      const hl = resolveHighlighterStyle(fh.color, fh.category, this.isDarkBg, fh.colorKey);
+      const attrs = {
+        class: `freehand-stroke-item freehand-highlighter-path${this.isDarkBg ? " is-dark-screen" : ""}`,
         "data-freehand-id": fh.id,
         d,
-        stroke: fh.color,
-        "stroke-width": Math.max(10, (fh.width || 15) * scale).toFixed(2),
-        "stroke-opacity": fh.opacity ?? 0.34,
-      });
+        stroke: hl.color,
+        "stroke-width": Math.max(12, (fh.width || 24) * scale).toFixed(2),
+        "stroke-opacity": hl.opacity,
+      };
+      if (hl.glow) {
+        attrs.style = `filter: drop-shadow(0 0 4px ${hl.color});`;
+      }
+      return createSvgEl("path", attrs);
     }
 
+    const penColor = resolveMarkStrokeColor(fh.color, fh.category, this.isDarkBg, fh.colorKey);
     const pixelPts = normalizedToPixelPoints(fh.points, this.width, this.height);
     const d = buildCalligraphyPolygonPath(pixelPts, getStrokeWidthPx(fh, scale));
     if (!d) return null;
@@ -1352,7 +1427,7 @@ export class AnnotationRenderer {
       class: "freehand-stroke-item freehand-pen-path",
       "data-freehand-id": fh.id,
       d,
-      fill: fh.color,
+      fill: penColor,
       "fill-opacity": fh.opacity ?? 0.94,
       stroke: "none",
     });
@@ -1407,10 +1482,11 @@ export class AnnotationRenderer {
         const strokesGroup = itemEl.querySelector(".annotation-strokes");
         const ann = annById.get(id);
         if (strokesGroup && ann) {
+          const markColor = resolveMarkStrokeColor(ann.color, ann.category, this.isDarkBg);
           this._populateStrokesGroup(
             strokesGroup,
             ann.strokes,
-            ann.color,
+            markColor,
             scale,
             this._shouldShowArrowForAnnotation(ann)
           );
@@ -1558,15 +1634,16 @@ export class AnnotationRenderer {
       "data-color": ann.color,
     });
 
-    // 1. 手绘笔迹层（真钢笔可变宽笔锋多边形，智能根据图外/图内与 arrowMode 控制引导线显隐）
+    // 1. 手绘笔迹层（暗底原图上的红圈/下划线/波浪自动提亮为高对比暗底亮色，图外文字保持深墨水色）
+    const markColor = resolveMarkStrokeColor(ann.color, ann.category, this.isDarkBg);
     const strokesGroup = createSvgEl("g", {
       class: "annotation-strokes",
-      style: `color:${ann.color};`,
+      style: `color:${markColor};`,
     });
     this._populateStrokesGroup(
       strokesGroup,
       ann.strokes,
-      ann.color,
+      markColor,
       scale,
       this._shouldShowArrowForAnnotation(ann)
     );
@@ -1608,9 +1685,13 @@ export class AnnotationRenderer {
     }
     textGroup.appendChild(bgRect);
 
+    const textFillColor =
+      this.isDarkBg && !isAnnotationOutsideImage(ann.box)
+        ? resolveMarkStrokeColor(ann.color, ann.category, true)
+        : ann.color;
     const textEl = createSvgEl("text", {
       class: "annotation-text-label",
-      fill: ann.color,
+      fill: textFillColor,
     });
     textGroup.appendChild(textEl);
 
@@ -2054,24 +2135,43 @@ export class AnnotationRenderer {
       const isHighlighter = tool === "highlighter";
       const widthSpec = DRAW_WIDTH_LEVELS[this.drawWidthLevel] || DRAW_WIDTH_LEVELS.medium;
       const strokeBaseW = isHighlighter ? widthSpec.highlighter : widthSpec.pen;
-      const previewEl = createSvgEl("path", {
-        class: isHighlighter ? "freehand-highlighter-path" : "freehand-pen-path",
+      const hlStyle = resolveHighlighterStyle(
+        this.drawColor,
+        this.drawCategory,
+        this.isDarkBg,
+        this.drawColorKey
+      );
+      const penColor = resolveMarkStrokeColor(
+        this.drawColor,
+        this.drawCategory,
+        this.isDarkBg,
+        this.drawColorKey
+      );
+      const previewAttrs = {
+        class: isHighlighter
+          ? `freehand-highlighter-path${this.isDarkBg ? " is-dark-screen" : ""}`
+          : "freehand-pen-path",
         d: "",
-        fill: isHighlighter ? "none" : this.drawColor,
+        fill: isHighlighter ? "none" : penColor,
         "fill-opacity": isHighlighter ? "0" : "0.94",
-        stroke: isHighlighter ? this.drawColor : "none",
-        "stroke-width": isHighlighter ? Math.max(8, strokeBaseW * scale).toFixed(2) : "0",
-        "stroke-opacity": isHighlighter ? "0.34" : "0",
-      });
+        stroke: isHighlighter ? hlStyle.color : "none",
+        "stroke-width": isHighlighter ? Math.max(12, strokeBaseW * scale).toFixed(2) : "0",
+        "stroke-opacity": isHighlighter ? String(hlStyle.opacity) : "0",
+      };
+      if (isHighlighter && hlStyle.glow) {
+        previewAttrs.style = `filter: drop-shadow(0 0 4px ${hlStyle.color});`;
+      }
+      const previewEl = createSvgEl("path", previewAttrs);
       layers._overlay.appendChild(previewEl);
 
       this.interaction = {
         mode: "draw",
         tool,
         category: this.drawCategory,
+        colorKey: this.drawColorKey,
         color: this.drawColor,
         width: strokeBaseW,
-        opacity: isHighlighter ? 0.34 : 0.94,
+        opacity: isHighlighter ? hlStyle.opacity : 0.94,
         startNorm: [startNormX, startNormY],
         points: [[startNormX, startNormY]],
         previewPoints: null,
@@ -2103,7 +2203,7 @@ export class AnnotationRenderer {
 
       const strokeWidthPx =
         fh.tool === "highlighter"
-          ? Math.max(10, (fh.width || 15) * scale)
+          ? Math.max(12, (fh.width || 24) * scale)
           : getStrokeWidthPx(fh, scale);
       const hitRadius = Math.max(12 * scale, strokeWidthPx * 0.9);
       const dist = pointToPolylineDistPx(px, py, fh.points, this.width, this.height);
@@ -2373,10 +2473,10 @@ export class AnnotationRenderer {
       let minDy = -Infinity;
       let maxDy = Infinity;
       for (const item of ds.items) {
-        minDx = Math.max(minDx, -0.55 - item.originBox.x);
-        maxDx = Math.min(maxDx, 1.62 - item.originBox.x);
-        minDy = Math.max(minDy, -0.1 - item.originBox.y);
-        maxDy = Math.min(maxDy, 1.08 - item.originBox.y);
+        minDx = Math.max(minDx, -0.72 - item.originBox.x);
+        maxDx = Math.min(maxDx, 1.75 - item.originBox.x);
+        minDy = Math.max(minDy, -0.25 - item.originBox.y);
+        maxDy = Math.min(maxDy, 2.45 - item.originBox.y);
       }
       const dx = clamp(deltaNormX, minDx, maxDx);
       const dy = clamp(deltaNormY, minDy, maxDy);
@@ -2386,8 +2486,8 @@ export class AnnotationRenderer {
       for (const item of ds.items) {
         const nextBox = {
           ...item.originBox,
-          x: clamp(item.originBox.x + dx, -0.55, 1.62),
-          y: clamp(item.originBox.y + dy, -0.1, 1.08),
+          x: clamp(item.originBox.x + dx, -0.72, 1.75),
+          y: clamp(item.originBox.y + dy, -0.25, 2.45),
         };
         item.currentBox = nextBox;
         const rot = item.annSnapshot.rotation || 0;
@@ -2406,7 +2506,7 @@ export class AnnotationRenderer {
           this._populateStrokesGroup(
             item.strokesGroupEl,
             nextStrokes,
-            item.annSnapshot.color,
+            resolveMarkStrokeColor(item.annSnapshot.color, item.annSnapshot.category, this.isDarkBg),
             ds.scale,
             this._shouldShowArrowForAnnotation(item.id)
           );
@@ -2415,9 +2515,9 @@ export class AnnotationRenderer {
       return;
     }
 
-    // mode === "move-box"（允许自由拖入图内或拖出图外，并实时刷新点选单箭头与对齐参考线）
-    const rawX = clamp(ds.originBox.x + deltaNormX, -0.55, 1.62);
-    const rawY = clamp(ds.originBox.y + deltaNormY, -0.1, 1.08);
+    // mode === "move-box"（允许自由拖到左/右/下任意图外画布或图内，实时刷新引导线与对齐参考线）
+    const rawX = clamp(ds.originBox.x + deltaNormX, -0.72, 1.75);
+    const rawY = clamp(ds.originBox.y + deltaNormY, -0.25, 2.45);
     const snapped = this._applySnapAndRenderGuides(ds, rawX, rawY, Boolean(evt.altKey));
 
     const nextBox = {
@@ -2447,7 +2547,7 @@ export class AnnotationRenderer {
     this._populateStrokesGroup(
       ds.strokesGroupEl,
       nextStrokes,
-      ds.annSnapshot.color,
+      resolveMarkStrokeColor(ds.annSnapshot.color, ds.annSnapshot.category, this.isDarkBg),
       ds.scale,
       this._shouldShowArrowForAnnotation(ds.id)
     );
@@ -2491,6 +2591,7 @@ export class AnnotationRenderer {
       if (finalPoints.length >= 2 && this.callbacks.onFreehandComplete) {
         this.callbacks.onFreehandComplete({
           category: ds.category,
+          colorKey: ds.colorKey || ds.category,
           color: ds.color,
           tool: ds.tool,
           width: ds.width,

@@ -245,9 +245,7 @@ export async function saveNotebookById(notebookId = DEFAULT_NOTEBOOK_ID, snapsho
       arrowMode:
         snapshot?.arrowMode === "all" || snapshot?.arrowMode === "none"
           ? snapshot.arrowMode
-          : snapshot?.showArrows
-            ? "all"
-            : "selected",
+          : "selected",
       usageStats: snapshot?.usageStats || null,
       pages,
     };
@@ -437,9 +435,7 @@ export function exportProjectFile(snapshot) {
     arrowMode:
       snapshot.arrowMode === "all" || snapshot.arrowMode === "none"
         ? snapshot.arrowMode
-        : snapshot.showArrows
-          ? "all"
-          : "selected",
+        : "selected",
     usageStats: snapshot.usageStats || null,
     pages: snapshot.pages,
   };
@@ -501,6 +497,7 @@ export async function parseProjectFile(file) {
       imageId: String(p.imageId || ""),
       imageWidth: Math.max(100, Number(p.imageWidth) || 1200),
       imageHeight: Math.max(100, Number(p.imageHeight) || 1600),
+      isDarkBg: Boolean(p.isDarkBg || p.is_dark_bg),
       gridRows: Number(p.gridRows) || 64,
       gridCols: Number(p.gridCols) || 48,
       annotations: Array.isArray(p.annotations) ? p.annotations : [],
@@ -546,9 +543,7 @@ export async function parseProjectFile(file) {
     arrowMode:
       parsed.arrowMode === "all" || parsed.arrowMode === "none"
         ? parsed.arrowMode
-        : parsed.showArrows
-          ? "all"
-          : "selected",
+        : "selected",
     usageStats: parsed.usageStats && typeof parsed.usageStats === "object" ? parsed.usageStats : null,
     pages: validPages,
   };

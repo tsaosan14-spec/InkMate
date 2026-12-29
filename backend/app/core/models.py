@@ -43,12 +43,12 @@ class Rect:
 
     def clamped_canvas(
         self,
-        min_x: float = -0.58,
-        max_x: float = 1.68,
-        min_y: float = -0.12,
-        max_y: float = 1.12,
+        min_x: float = -0.65,
+        max_x: float = 1.75,
+        min_y: float = -0.22,
+        max_y: float = 2.40,
     ) -> "Rect":
-        """将矩形限制在支持图外批注栏的扩展画布边界内（V1.8.0 新增）。"""
+        """将矩形限制在支持左右双侧图外批注栏与底部自然延伸的扩展画布边界内（V1.9.0）。"""
         max_w = max(0.02, max_x - min_x)
         max_h = max(0.02, max_y - min_y)
         w = max(0.02, min(self.w, max_w))
@@ -205,7 +205,7 @@ class AnnotationItem:
 
 @dataclass
 class ImageAnalysis:
-    """上传笔记图的分析结果（供排版避让、Mock、Gemini 与 OpenAI 兼容生成复用）。"""
+    """上传笔记图的分析结果（供排版避让、OCR 预处理、Mock、Gemini 与 OpenAI 兼容生成复用）。"""
 
     image_id: str
     width: int
@@ -213,6 +213,7 @@ class ImageAnalysis:
     ink_grid: list[list[float]]  # shape: [rows][cols]，每格墨迹占比 0.0~1.0
     content_regions: list[Rect]  # 检测到的疑似文字内容块，用于笔迹锚定
     paper_bounds: Rect | None = None  # 识别到的有效纸面边界（排除深色桌面边缘）
+    is_dark_bg: bool = False  # 是否为黑底白字 / 深色模式截图（V1.9.0 新增）
 
     def meta_dict(self) -> dict[str, Any]:
         return {
@@ -223,4 +224,5 @@ class ImageAnalysis:
             "grid_cols": len(self.ink_grid[0]) if self.ink_grid else 0,
             "detected_regions": [asdict(r) for r in self.content_regions],
             "paper_bounds": self.paper_bounds.to_dict() if self.paper_bounds else None,
+            "is_dark_bg": bool(self.is_dark_bg),
         }

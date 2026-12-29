@@ -48,12 +48,86 @@ export const DEFAULT_FONT_SIZE = 22;
 export const MIN_FONT_SIZE = 14;
 export const MAX_FONT_SIZE = 36;
 
-// V1.6.0 自由手绘笔 3 档粗细配置（钢笔 / 荧光笔）
+// V1.6.0 / V1.9.0 自由手绘笔 3 档粗细配置（钢笔 2.0/3.0/4.6；荧光马克笔 18/24/32 饱满罩整行）
 export const DRAW_WIDTH_LEVELS = {
-  thin: { label: "细", pen: 2.0, highlighter: 10 },
-  medium: { label: "中", pen: 3.0, highlighter: 15 },
-  thick: { label: "粗", pen: 4.6, highlighter: 22 },
+  thin: { label: "细", pen: 2.0, highlighter: 18 },
+  medium: { label: "中", pen: 3.0, highlighter: 24 },
+  thick: { label: "粗", pen: 4.6, highlighter: 32 },
 };
+
+// V1.9.0 双模式荧光笔与暗底亮墨统一配色引擎（SVG 与 Canvas 导出 100% 一致）
+const LIGHT_HIGHLIGHTER_PALETTE = {
+  correction: "#FB7185",
+  supplement: "#38BDF8",
+  encouragement: "#4ADE80",
+  inspiration: "#C084FC",
+  yellow: "#FDE047",
+};
+
+const DARK_HIGHLIGHTER_PALETTE = {
+  correction: "#FF4D79",
+  supplement: "#38BDF8",
+  encouragement: "#4ADE80",
+  inspiration: "#C084FC",
+  yellow: "#FACC15",
+};
+
+const DARK_MARK_STROKE_PALETTE = {
+  correction: "#FF5C63",
+  supplement: "#60A5FA",
+  encouragement: "#4ADE80",
+  inspiration: "#C084FC",
+  yellow: "#FDE047",
+};
+
+function detectPaletteKey(baseColor, category, colorKey = null) {
+  if (colorKey === "yellow") return "yellow";
+  const c = String(baseColor || "").trim().toUpperCase();
+  if (c === "#EAB308" || c === "#FACC15" || c === "#FDE047" || c === "#CA8A04") {
+    return "yellow";
+  }
+  if (category && LIGHT_HIGHLIGHTER_PALETTE[category]) return category;
+  return "supplement";
+}
+
+/**
+ * V1.9.0 统一解析荧光笔渲染样式：
+ * - 白纸亮底：multiply 正片叠底 + 清爽水彩荧光色 + opacity 0.42
+ * - 黑底深色图：screen 滤色 + 高饱和霓虹荧光色 + opacity 0.52 + 柔和霓虹发光
+ */
+export function resolveHighlighterStyle(baseColor, category, isDarkBg = false, colorKey = null) {
+  const key = detectPaletteKey(baseColor, category, colorKey);
+  if (isDarkBg) {
+    return {
+      color: DARK_HIGHLIGHTER_PALETTE[key] || DARK_HIGHLIGHTER_PALETTE.yellow,
+      opacity: 0.56,
+      blendMode: "screen",
+      glow: true,
+    };
+  }
+  return {
+    color: LIGHT_HIGHLIGHTER_PALETTE[key] || LIGHT_HIGHLIGHTER_PALETTE.yellow,
+    opacity: 0.42,
+    blendMode: "multiply",
+    glow: false,
+  };
+}
+
+/**
+ * V1.9.0 统一解析落在原图上的标记笔迹/钢笔颜色：
+ * - 黑底深色图自动提亮为高对比亮墨色，确保黑底清晰锐利
+ * - 白纸亮底保持沉稳深墨水色
+ */
+export function resolveMarkStrokeColor(baseColor, category, isDarkBg = false, colorKey = null) {
+  const key = detectPaletteKey(baseColor, category, colorKey);
+  if (isDarkBg) {
+    return DARK_MARK_STROKE_PALETTE[key] || baseColor || "#60A5FA";
+  }
+  if (key === "yellow") {
+    return "#EAB308";
+  }
+  return baseColor || (DEFAULT_CATEGORIES[category]?.color ?? "#1D4ED8");
+}
 
 // 纯本地系统字体预设（零外链，SVG 预览与高清 Canvas 导出共用）
 export const FONT_PRESETS = {
@@ -98,14 +172,14 @@ export function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
 }
 
-/** V1.8.0 判断批注文字框是否位于原图画布外侧（图外批注在智能模式下自动显示曲线引导线） */
+/** V1.8.0 / V1.9.0 判断批注文字框是否位于原图画布外侧（同时识别左侧图外、右侧图外与上下图外） */
 export function isAnnotationOutsideImage(box) {
   if (!box || typeof box !== "object") return false;
   const x = Number(box.x ?? 0);
   const y = Number(box.y ?? 0);
   const w = Number(box.w ?? 0);
   const h = Number(box.h ?? 0);
-  return x >= 0.98 || x + w <= 0.02 || y + h <= 0.02 || y >= 0.98;
+  return x >= 0.98 || x < -0.02 || x + w <= 0.02 || y + h <= 0.02 || y >= 0.98;
 }
 
 function defaultLayerVisibility() {
@@ -157,12 +231,12 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
     h: clamp(Number(raw?.anchor?.h ?? 0.05), 0.02, 0.95),
   };
 
-  // V1.8.0 放开文字框与引导线支持图外画布坐标，默认可安全排布在图片右侧外侧（x >= 1.04）
+  // V1.9.0 放开文字框与引导线支持左/右双侧图外画布及底部自然延伸
   const box = {
-    x: clamp(Number(raw?.box?.x ?? 1.045), -0.58, 1.68),
-    y: clamp(Number(raw?.box?.y ?? 0.2), -0.12, 1.12),
-    w: clamp(Number(raw?.box?.w ?? 0.34), 0.08, 0.95),
-    h: clamp(Number(raw?.box?.h ?? 0.09), 0.04, 0.95),
+    x: clamp(Number(raw?.box?.x ?? 1.045), -0.72, 1.75),
+    y: clamp(Number(raw?.box?.y ?? 0.2), -0.25, 2.45),
+    w: clamp(Number(raw?.box?.w ?? 0.36), 0.08, 0.95),
+    h: clamp(Number(raw?.box?.h ?? 0.09), 0.04, 1.4),
   };
 
   let clozeBox = null;
@@ -181,8 +255,8 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
         .map((s) => ({
           kind: String(s.kind || "line"),
           points: s.points.map((pt) => [
-            clamp(Number(pt[0] ?? 0), -0.68, 1.78),
-            clamp(Number(pt[1] ?? 0), -0.18, 1.18),
+            clamp(Number(pt[0] ?? 0), -0.8, 1.88),
+            clamp(Number(pt[1] ?? 0), -0.32, 2.55),
           ]),
           width: Number(s.width ?? 2.2),
           opacity: clamp(Number(s.opacity ?? 0.9), 0.1, 1),
@@ -225,33 +299,45 @@ export function normalizeAnnotation(raw, categories = DEFAULT_CATEGORIES) {
   };
 }
 
-/** 规范化单条自由手绘笔迹 */
+/** 规范化单条自由手绘笔迹（V1.9.0 支持经典荧光黄 colorKey="yellow"） */
 export function normalizeFreehandStroke(raw, categories = DEFAULT_CATEGORIES) {
-  const category = categories[raw?.category] ? raw.category : "correction";
+  const isYellow =
+    raw?.colorKey === "yellow" ||
+    raw?.category === "yellow" ||
+    String(raw?.color || "").toUpperCase() === "#EAB308" ||
+    String(raw?.color || "").toUpperCase() === "#FACC15" ||
+    String(raw?.color || "").toUpperCase() === "#FDE047";
+  const category = categories[raw?.category]
+    ? raw.category
+    : isYellow
+      ? "supplement"
+      : "correction";
   const catMeta = categories[category] || DEFAULT_CATEGORIES.correction;
   const tool = raw?.tool === "highlighter" ? "highlighter" : "pen";
   const points = Array.isArray(raw?.points)
-    ? raw.points.map((pt) => [clamp(Number(pt[0] ?? 0), 0, 1), clamp(Number(pt[1] ?? 0), 0, 1)])
+    ? raw.points.map((pt) => [
+        clamp(Number(pt[0] ?? 0), -0.8, 1.88),
+        clamp(Number(pt[1] ?? 0), -0.32, 2.55),
+      ])
     : [];
 
   return {
     id: String(raw?.id || `fh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
     category,
-    color: String(raw?.color || catMeta.color),
+    colorKey: isYellow ? "yellow" : category,
+    color: String(raw?.color || (isYellow ? "#EAB308" : catMeta.color)),
     tool,
-    width: Number(raw?.width ?? (tool === "highlighter" ? 15 : 3.0)),
-    opacity: clamp(Number(raw?.opacity ?? (tool === "highlighter" ? 0.34 : 0.94)), 0.1, 1),
+    width: Number(raw?.width ?? (tool === "highlighter" ? 24 : 3.0)),
+    opacity: clamp(Number(raw?.opacity ?? (tool === "highlighter" ? 0.42 : 0.94)), 0.1, 1),
     points,
   };
 }
 
-/** V1.8.1 规范化引导线三态（将旧版本 "auto" 自动平滑迁移为默认 "selected" 点选单箭头） */
-export function normalizeArrowMode(rawMode, fallbackShowArrows = false) {
+/** V1.8.1 / V1.9.0 规范化引导线三态（缺失、"auto" 或未知值统一归为默认 "selected" 点选单箭头） */
+export function normalizeArrowMode(rawMode, _fallbackShowArrows = false) {
   if (rawMode === "all") return "all";
   if (rawMode === "none") return "none";
-  if (rawMode === "selected") return "selected";
-  if (rawMode === "auto") return "selected";
-  return fallbackShowArrows ? "all" : "selected";
+  return "selected";
 }
 
 /** 提取单页图片元信息快照（复用字符串引用，供裁剪/旋转撤回重做栈轻盈保存） */
@@ -263,6 +349,7 @@ function buildImageMetaFromPage(pageLike) {
     imageId: String(pageLike.imageId || ""),
     imageWidth: Math.max(100, Number(pageLike.imageWidth) || 1200),
     imageHeight: Math.max(100, Number(pageLike.imageHeight) || 1600),
+    isDarkBg: Boolean(pageLike.isDarkBg || pageLike.is_dark_bg),
     pageSummary: String(pageLike.pageSummary || ""),
   };
 }
@@ -295,12 +382,14 @@ function createNormalizedPage(raw, categories = DEFAULT_CATEGORIES) {
   const imageId = String(raw?.imageId || raw?.image_id || "");
   const imageWidth = Math.max(100, Number(raw?.imageWidth || raw?.width) || 1200);
   const imageHeight = Math.max(100, Number(raw?.imageHeight || raw?.height) || 1600);
+  const isDarkBg = Boolean(raw?.isDarkBg || raw?.is_dark_bg);
   const baseImageMeta = buildImageMetaFromPage({
     imageUrl,
     imageDataUrl,
     imageId,
     imageWidth,
     imageHeight,
+    isDarkBg,
     pageSummary,
   });
 
@@ -333,6 +422,7 @@ function createNormalizedPage(raw, categories = DEFAULT_CATEGORIES) {
     imageId,
     imageWidth,
     imageHeight,
+    isDarkBg,
     gridRows: Number(raw?.gridRows || raw?.grid_rows) || 64,
     gridCols: Number(raw?.gridCols || raw?.grid_cols) || 48,
     annotations,
@@ -369,6 +459,7 @@ class AppStore {
       arrowMode: "selected", // V1.8.1 三态引导线：selected（默认仅点选某条时显示该条）| all（全显）| none（全隐）
       activeTool: "select", // select | region | crop | pen | highlighter | eraser
       drawCategory: "correction",
+      drawColorKey: "correction", // V1.9.0 支持 correction | supplement | encouragement | inspiration | yellow
       drawWidthLevel: "medium", // V1.6.0 自由手绘笔 3 档粗细：thin | medium | thick
       subjects: {},
       styles: {},
@@ -511,6 +602,7 @@ class AppStore {
       image_id: page.imageId,
       width: page.imageWidth,
       height: page.imageHeight,
+      isDarkBg: Boolean(page.isDarkBg),
       grid_rows: page.gridRows,
       grid_cols: page.gridCols,
       objectUrl: displayUrl,
@@ -746,11 +838,40 @@ class AppStore {
     return true;
   }
 
-  /** 切换自由手绘笔归属的四色图层 */
-  setDrawCategory(category) {
-    if (!this.state.categories[category]) return;
-    this.state.drawCategory = category;
+  /** 切换自由手绘笔归属的四色图层或 V1.9.0 经典荧光黄 */
+  setDrawCategory(categoryOrYellow) {
+    if (categoryOrYellow === "yellow") {
+      this.state.drawCategory = "supplement";
+      this.state.drawColorKey = "yellow";
+      this.notify("tool");
+      return;
+    }
+    if (!this.state.categories[categoryOrYellow]) return;
+    this.state.drawCategory = categoryOrYellow;
+    this.state.drawColorKey = categoryOrYellow;
     this.notify("tool");
+  }
+
+  /** V1.9.0 更新指定页的暗底（黑底深色图）标记并驱动画布重绘霓虹荧光/亮墨色 */
+  setPageDarkBg(pageId, isDarkBg) {
+    const found = this.findPageById(pageId);
+    if (!found) return false;
+    const next = Boolean(isDarkBg);
+    if (found.page.isDarkBg === next) return false;
+    found.page.isDarkBg = next;
+    if (Array.isArray(found.page.history)) {
+      const curSnap = found.page.history[found.page.historyIndex];
+      if (curSnap?.imageMeta) {
+        curSnap.imageMeta.isDarkBg = next;
+      }
+    }
+    if (this.getActivePage()?.id === found.page.id && this.state.image) {
+      this.state.image.isDarkBg = next;
+      this.notify("annotations");
+    } else {
+      this.notify("persist-only");
+    }
+    return true;
   }
 
   /** V1.6.0 切换自由手绘笔 3 档粗细：thin | medium | thick */
@@ -1144,6 +1265,7 @@ class AppStore {
       imageId: page.imageId,
       imageWidth: page.imageWidth,
       imageHeight: page.imageHeight,
+      isDarkBg: Boolean(page.isDarkBg),
       gridRows: page.gridRows,
       gridCols: page.gridCols,
       annotations: deepClone(page.annotations),
@@ -1228,6 +1350,9 @@ class AppStore {
       targetPage.imageId = payload.image.image_id || targetPage.imageId;
       targetPage.imageWidth = payload.image.width || targetPage.imageWidth;
       targetPage.imageHeight = payload.image.height || targetPage.imageHeight;
+      if (typeof payload.image.is_dark_bg === "boolean") {
+        targetPage.isDarkBg = payload.image.is_dark_bg;
+      }
       targetPage.gridRows = payload.image.grid_rows || 64;
       targetPage.gridCols = payload.image.grid_cols || 48;
     }
@@ -1352,6 +1477,9 @@ class AppStore {
         page.imageId = m.imageId || "";
         page.imageWidth = Math.max(100, Number(m.imageWidth) || page.imageWidth);
         page.imageHeight = Math.max(100, Number(m.imageHeight) || page.imageHeight);
+        if (typeof m.isDarkBg === "boolean") {
+          page.isDarkBg = m.isDarkBg;
+        }
         if (m.pageSummary !== undefined) {
           page.pageSummary = String(m.pageSummary || "");
         }
@@ -1360,6 +1488,7 @@ class AppStore {
           image_id: page.imageId,
           width: page.imageWidth,
           height: page.imageHeight,
+          isDarkBg: Boolean(page.isDarkBg),
           grid_rows: page.gridRows,
           grid_cols: page.gridCols,
           objectUrl: displayUrl,

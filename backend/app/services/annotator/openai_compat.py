@@ -29,12 +29,14 @@ from app.services.annotator.base import (
     build_usage_dict,
     build_vision_prompt,
     make_empty_usage,
+    map_local_ocr_lines_to_page,
     normalize_crop_box,
     parse_annotations_json,
     parse_vision_payload,
     prepare_cropped_image_base64,
     prepare_full_image_base64,
 )
+from app.services.ocr_service import extract_ocr_lines
 
 
 class OpenAICompatAnnotator(BaseAnnotator):
@@ -154,12 +156,14 @@ class OpenAICompatAnnotator(BaseAnnotator):
         if not image_bytes:
             raise ValueError("OpenAI 兼容视觉批注需要提供原始笔记图片数据（image_bytes）。")
 
+        ocr_lines = extract_ocr_lines(image_bytes, is_dark_bg=analysis.is_dark_bg)
         image_b64 = prepare_full_image_base64(image_bytes, max_side=1440, quality=88)
         prompt = build_vision_prompt(
             analysis.paper_bounds,
             subject=subject,
             style=style,
             custom_hint=custom_hint,
+            ocr_lines=ocr_lines,
         )
 
         messages = [
@@ -191,6 +195,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
             max_items=6,
             id_prefix="ann",
             image_bytes=image_bytes,
+            ocr_lines=ocr_lines,
         )
         if not draft_items:
             raise RuntimeError("OpenAI 兼容模型未返回有效纸面批注条目，请重试。")
@@ -199,6 +204,8 @@ class OpenAICompatAnnotator(BaseAnnotator):
             draft_items,
             analysis.ink_grid,
             paper_bounds=analysis.paper_bounds,
+            image_width=analysis.width,
+            image_height=analysis.height,
         )
         return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]
 
@@ -218,12 +225,20 @@ class OpenAICompatAnnotator(BaseAnnotator):
         if not image_bytes:
             raise ValueError("OpenAI 兼容局部精批需要提供原始笔记图片数据（image_bytes）。")
 
+        import base64 as _b64
+
         norm_crop = normalize_crop_box(crop_box)
         cropped_b64 = prepare_cropped_image_base64(image_bytes, norm_crop, max_side=1440, quality=90)
+        local_ocr_lines = extract_ocr_lines(
+            _b64.b64decode(cropped_b64),
+            is_dark_bg=analysis.is_dark_bg,
+        )
+        page_ocr_lines = map_local_ocr_lines_to_page(local_ocr_lines, norm_crop)
         prompt = build_region_vision_prompt(
             subject=subject,
             style=style,
             custom_hint=custom_hint,
+            ocr_lines=local_ocr_lines,
         )
 
         messages = [
@@ -254,6 +269,7 @@ class OpenAICompatAnnotator(BaseAnnotator):
             max_items=3,
             id_prefix="reg",
             image_bytes=image_bytes,
+            ocr_lines=page_ocr_lines,
         )
         if not draft_items:
             raise RuntimeError("OpenAI 兼容模型未在选区内识别出有效批注，请重试。")
@@ -263,6 +279,8 @@ class OpenAICompatAnnotator(BaseAnnotator):
             draft_items,
             occupied_grid,
             paper_bounds=analysis.paper_bounds,
+            image_width=analysis.width,
+            image_height=analysis.height,
         )
         laid_out = avoid_existing_outside_boxes(laid_out, existing_annotations)
         return [replace(item, strokes=build_strokes_for_annotation(item)) for item in laid_out]

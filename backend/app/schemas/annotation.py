@@ -11,10 +11,10 @@ from app.core.models import AnnotationItem, Rect, Stroke
 
 
 class RectSchema(BaseModel):
-    """归一化矩形区域模型（支持图内 [0, 1] 及图外画布扩展坐标 x ∈ [-0.65, 1.75]、y ∈ [-0.20, 1.20]）。"""
+    """归一化矩形区域模型（支持图内 [0, 1] 及左右双侧图外、底部自然延伸坐标 x ∈ [-0.80, 1.90]、y ∈ [-0.35, 2.60]）。"""
 
-    x: float = Field(..., description="左上角归一化横坐标（允许延伸至图外画布）")
-    y: float = Field(..., description="左上角归一化纵坐标（允许延伸至图外画布）")
+    x: float = Field(..., description="左上角归一化横坐标（允许延伸至左右两侧图外画布）")
+    y: float = Field(..., description="左上角归一化纵坐标（允许延伸至上下图外画布）")
     w: float = Field(..., description="归一化宽度")
     h: float = Field(..., description="归一化高度")
 
@@ -24,10 +24,13 @@ class RectSchema(BaseModel):
 
 
 class StrokeSchema(BaseModel):
-    """单条手绘矢量笔迹模型（点列允许延伸至图外画布 x ∈ [-0.65, 1.75]、y ∈ [-0.20, 1.20]）。"""
+    """单条手绘矢量笔迹模型（点列允许延伸至左右双侧与底部图外画布 x ∈ [-0.80, 1.90]、y ∈ [-0.35, 2.60]）。"""
 
     kind: str = Field(..., description="笔迹类型：circle/underline/wavy/check/bracket/arrow")
-    points: list[list[float]] = Field(default_factory=list, description="归一化点列 [[x, y], ...]（允许图外扩展坐标）")
+    points: list[list[float]] = Field(
+        default_factory=list,
+        description="归一化点列 [[x, y], ...]（允许左右/底部图外扩展坐标）",
+    )
     width: float = Field(default=2.4, description="笔迹基准线宽")
     opacity: float = Field(default=0.92, description="笔迹透明度")
     taper: bool = Field(default=True, description="是否启用钢笔可变宽笔锋渲染")
@@ -101,6 +104,19 @@ class AnnotationSchema(BaseModel):
         return AnnotationItem(**kwargs)
 
 
+class ImageMetaSchema(BaseModel):
+    """分析接口返回的笔记图像元数据结构（向后兼容 is_dark_bg 暗底标识）。"""
+
+    image_id: str = Field(..., description="图像缓存唯一标识")
+    width: int = Field(..., description="EXIF 校正后的原图像素宽")
+    height: int = Field(..., description="EXIF 校正后的原图像素高")
+    grid_rows: int = Field(default=64, description="墨迹密度网格行数")
+    grid_cols: int = Field(default=48, description="墨迹密度网格列数")
+    detected_regions: list[RectSchema] = Field(default_factory=list, description="检测到的候选文字区域")
+    paper_bounds: RectSchema | None = Field(default=None, description="有效纸面边界框")
+    is_dark_bg: bool = Field(default=False, description="是否为深色/黑底白字截图")
+
+
 class RelayoutRequest(BaseModel):
     """智能避让重排接口请求模型。"""
 
@@ -109,6 +125,18 @@ class RelayoutRequest(BaseModel):
     prefer_margin_outside: bool = Field(
         default=True,
         description="是否默认将批注整齐排在图片右侧画布外侧（False 时回落图内贴身避让）",
+    )
+    image_width: int | None = Field(
+        default=None,
+        ge=1,
+        le=20000,
+        description="前端当前页真实图片像素宽度（服务重启缓存未命中时仍可精准计算双栏高度）",
+    )
+    image_height: int | None = Field(
+        default=None,
+        ge=1,
+        le=20000,
+        description="前端当前页真实图片像素高度（服务重启缓存未命中时仍可精准计算双栏高度）",
     )
 
 

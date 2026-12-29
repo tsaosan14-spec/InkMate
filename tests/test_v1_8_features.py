@@ -276,8 +276,8 @@ class TestV18Features(unittest.TestCase):
         self.assertLessEqual(cal_cloze.x2, cal_anchor.x2 + 0.01)
 
     def test_v1_8_api_version_health_and_relayout_outside_contract(self) -> None:
-        """校验 app.version == 1.8.1、/api/health 零密钥泄露与 /api/notes/relayout 图外透传。"""
-        self.assertEqual(app.version, "1.8.1")
+        """校验 app.version == 1.9.0、/api/health 零密钥泄露与 /api/notes/relayout 图外透传。"""
+        self.assertEqual(app.version, "1.9.0")
         mock_cfg = {
             "configured_mode": "mock",
             "gemini_api_key": "NEVER-LEAK-V18-GEMINI",
@@ -292,7 +292,7 @@ class TestV18Features(unittest.TestCase):
         }
         with patch("app.api.notes.load_runtime_config", return_value=mock_cfg):
             health = health_check()
-        self.assertEqual(health["version"], "1.8.1")
+        self.assertEqual(health["version"], "1.9.0")
         self.assertNotIn("NEVER-LEAK-V18", json.dumps(health, ensure_ascii=False))
 
         # 校验 RelayoutRequest 接受图外坐标、默认 prefer_margin_outside=True 及透传生效
@@ -338,7 +338,7 @@ class TestV18Features(unittest.TestCase):
         app_text = (FRONTEND_DIR / "js" / "app.js").read_text(encoding="utf-8")
         mobile_text = (FRONTEND_DIR / "mobile.html").read_text(encoding="utf-8")
 
-        self.assertIn("V1.8.1", html_text)
+        self.assertIn("V1.9.0", html_text)
         # V1.8.1 前端精修契约：点选单箭头、画笔旁显眼中文撤回重做、裁剪旋转可撤销、垂直手风琴标签无横向滚动
         self.assertRegex(state_text, r'arrowMode:\s*"selected"')
         self.assertIn("normalizeArrowMode", state_text)

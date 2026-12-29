@@ -20,11 +20,11 @@ from app.core.models import AnnotationItem, Rect, Stroke
 # 原图内标记坐标安全裁剪范围（紧贴原图字迹）
 COORD_MIN = 0.005
 COORD_MAX = 0.995
-# 图外画布引导线允许的扩展坐标范围（V1.8.0 支持平滑延伸到图外批注栏）
-CANVAS_X_MIN = -0.65
-CANVAS_X_MAX = 1.75
-CANVAS_Y_MIN = -0.15
-CANVAS_Y_MAX = 1.15
+# 图外画布引导线允许的扩展坐标范围（V1.9.0 支持左右双侧图外栏与底部自然延伸）
+CANVAS_X_MIN = -0.72
+CANVAS_X_MAX = 1.82
+CANVAS_Y_MIN = -0.28
+CANVAS_Y_MAX = 2.48
 # 当 box 与 anchor 边界距离超过该阈值时，自动补画弯曲手绘引导箭头
 ARROW_MIN_DISTANCE = 0.020
 
@@ -164,9 +164,25 @@ def _choose_connection_points(
     box_pad = 0.008 if (box.x >= 0.98 or box.x2 <= 0.02) else 0.003
 
     if box.x >= 0.98:
-        # 明确位于右侧图外画布：固定从图外文字左缘平滑指向原图锚点右缘
+        # 明确位于右侧图外画布：从图外文字左缘平滑指向原图锚点右缘
         sx = box.x - box_pad
         ex = anchor.x2 + anchor_pad
+        sy = _clamp_between(
+            box.cy + (anchor.cy - box.cy) * 0.25,
+            box.y + box.h * 0.22,
+            box.y2 - box.h * 0.22,
+        )
+        ey = _clamp_between(
+            anchor.cy + (box.cy - anchor.cy) * 0.15,
+            anchor.y + anchor.h * 0.20,
+            anchor.y2 - anchor.h * 0.20,
+        )
+        return ((_clamp_x(sx), _clamp_y(sy)), (_clamp_x(ex), _clamp_y(ey)))
+
+    if box.x2 <= 0.02:
+        # V1.9.0 明确位于左侧图外画布：从图外文字右缘平滑微弯指向原图锚点左缘
+        sx = box.x2 + box_pad
+        ex = anchor.x - 0.004
         sy = _clamp_between(
             box.cy + (anchor.cy - box.cy) * 0.25,
             box.y + box.h * 0.22,

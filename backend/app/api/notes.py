@@ -54,7 +54,7 @@ _VALID_REQUEST_MODES = {"auto", "gemini", "gemini_deep", "openai", "mock"}
 _MAX_CUSTOM_HINT_LEN = 120
 _MAX_QUESTION_LEN = 300
 _MAX_HISTORY_TURNS = 12
-_API_VERSION = "1.8.1"
+_API_VERSION = "1.9.0"
 
 
 def _extract_usage_dict(annotator: Any) -> dict[str, int | bool]:
@@ -362,6 +362,8 @@ async def analyze_note(
 
     elapsed_ms = max(1, int((time.perf_counter() - t0) * 1000))
     page_summary = str(getattr(annotator, "last_page_summary", "") or "").strip()
+    image_meta = analysis.meta_dict()
+    image_meta["is_dark_bg"] = bool(getattr(analysis, "is_dark_bg", False))
     return {
         "mode": actual_mode,
         "model": used_model,
@@ -371,7 +373,7 @@ async def analyze_note(
         "elapsed_ms": elapsed_ms,
         "usage": _extract_usage_dict(annotator),
         "page_summary": page_summary,
-        "image": analysis.meta_dict(),
+        "image": image_meta,
         "annotations": [item.to_dict() for item in items],
         "categories": CATEGORY_META,
     }
@@ -510,14 +512,18 @@ def followup_annotation(payload: FollowupRequest) -> dict[str, Any]:
 
 @router.post("/api/notes/relayout")
 def relayout_notes(payload: RelayoutRequest) -> dict[str, Any]:
-    """基于缓存的真实墨迹网格与纸面边界对当前批注列表执行智能避让重排，并重算手绘笔迹。"""
+    """基于缓存的真实墨迹网格、纸面边界与真实图片宽高对当前批注列表执行避让重排，并重算手绘笔迹。"""
     cached = _cache_get(payload.image_id)
     paper_bounds = None
+    image_width = max(1, int(payload.image_width or 1000))
+    image_height = max(1, int(payload.image_height or 1000))
     if cached is not None and cached.ink_grid:
         ink_grid = cached.ink_grid
         paper_bounds = getattr(cached, "paper_bounds", None)
+        image_width = max(1, int(getattr(cached, "width", image_width) or image_width))
+        image_height = max(1, int(getattr(cached, "height", image_height) or image_height))
     else:
-        # 若缓存中找不到（例如后端重启后），回退为 64x48 全 0 空白网格
+        # 若缓存中找不到（例如后端重启后），回退为空白网格但仍尊重前端传入的真实图片尺寸
         ink_grid = [[0.0] * _FALLBACK_GRID_COLS for _ in range(_FALLBACK_GRID_ROWS)]
 
     domain_items = [item.to_domain() for item in payload.annotations]
@@ -527,6 +533,10 @@ def relayout_notes(payload: RelayoutRequest) -> dict[str, Any]:
         layout_kwargs["paper_bounds"] = paper_bounds
     if "prefer_margin_outside" in layout_params:
         layout_kwargs["prefer_margin_outside"] = payload.prefer_margin_outside
+    if "image_width" in layout_params:
+        layout_kwargs["image_width"] = image_width
+    if "image_height" in layout_params:
+        layout_kwargs["image_height"] = image_height
     laid_out = layout_annotations(domain_items, ink_grid, **layout_kwargs)
 
     # 位置变化后逐条重新生成手绘标记与引导箭头笔迹

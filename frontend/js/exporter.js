@@ -9,7 +9,12 @@
  * 4. 脱离 DOM 离屏合成任意笔记页（renderPageToDataUrl）并调用 POST /api/export/pdf 导出 墨伴_整本批注.pdf
  */
 
-import { getFontFamilyByPreset, isAnnotationOutsideImage } from "./state.js";
+import {
+  getFontFamilyByPreset,
+  isAnnotationOutsideImage,
+  resolveHighlighterStyle,
+  resolveMarkStrokeColor,
+} from "./state.js";
 import {
   TEXT_SOFT_HALO_COLOR,
   drawCalligraphyStroke,
@@ -104,49 +109,57 @@ function drawPageAnnotationsOnCanvas(
 
   const scale = getRenderScale(width, height);
   const fontFamily = getFontFamilyByPreset(fontPreset);
+  const isDarkBg = Boolean(pageLike?.isDarkBg || pageLike?.image?.isDarkBg);
   const layerVis = pageLike.visibleLayers || pageLike.layerVisibility || {};
   const annotations = Array.isArray(pageLike.annotations) ? pageLike.annotations : [];
   const freehandList = Array.isArray(pageLike.freehandStrokes) ? pageLike.freehandStrokes : [];
 
   let drawnCount = 0;
 
-  // 1. 先绘制可见图层的自由手绘笔迹（荧光笔 / 真钢笔）
+  // 1. 先绘制可见图层的自由手绘笔迹（V1.9.0 暗底自动切 screen 霓虹荧光笔 + 发光，白纸用 multiply 荧光笔）
   for (const fh of freehandList) {
     if (layerVis[fh.category] === false) continue;
     if (!Array.isArray(fh.points) || fh.points.length < 2) continue;
 
     if (fh.tool === "highlighter") {
+      const hl = resolveHighlighterStyle(fh.color, fh.category, isDarkBg, fh.colorKey);
       ctx.save();
       if (!transparentBg) {
-        ctx.globalCompositeOperation = "multiply";
+        ctx.globalCompositeOperation = hl.blendMode;
       }
-      ctx.strokeStyle = fh.color;
-      ctx.lineWidth = Math.max(10, (fh.width || 15) * scale);
-      ctx.globalAlpha = fh.opacity ?? 0.34;
+      ctx.strokeStyle = hl.color;
+      ctx.lineWidth = Math.max(12, (fh.width || 24) * scale);
+      ctx.globalAlpha = hl.opacity;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
+      if (hl.glow) {
+        ctx.shadowColor = hl.color;
+        ctx.shadowBlur = Math.max(5, 8 * scale);
+      }
       drawSmoothPointsOnCanvas(ctx, fh.points, width, height);
       ctx.restore();
     } else {
+      const penColor = resolveMarkStrokeColor(fh.color, fh.category, isDarkBg, fh.colorKey);
       const pixelPts = normalizedToPixelPoints(fh.points, width, height);
       drawCalligraphyStroke(
         ctx,
         pixelPts,
         getStrokeWidthPx(fh, scale),
-        fh.color,
+        penColor,
         fh.opacity ?? 0.94
       );
     }
     drawnCount += 1;
   }
 
-  // 2. 再绘制可见的四色结构化批注
+  // 2. 再绘制可见的四色结构化批注（暗底原图上的红圈/下划线自动提亮，图外文字保持深墨水色）
   const visibleItems = annotations.filter(
     (ann) => ann.visible !== false && layerVis[ann.category] !== false
   );
 
   for (const ann of visibleItems) {
     const drawArrowForAnn = shouldDrawArrowOnExport(ann, { showArrows, arrowMode });
+    const markColor = resolveMarkStrokeColor(ann.color, ann.category, isDarkBg);
     if (Array.isArray(ann.strokes)) {
       for (const stroke of ann.strokes) {
         if (!Array.isArray(stroke.points) || stroke.points.length < 2) continue;
@@ -158,10 +171,10 @@ function drawPageAnnotationsOnCanvas(
 
         if (stroke.taper !== false) {
           const pixelPts = normalizedToPixelPoints(stroke.points, width, height);
-          drawCalligraphyStroke(ctx, pixelPts, basePxWidth, ann.color, opacity);
+          drawCalligraphyStroke(ctx, pixelPts, basePxWidth, markColor, opacity);
         } else {
           ctx.save();
-          ctx.strokeStyle = ann.color;
+          ctx.strokeStyle = markColor;
           ctx.lineWidth = basePxWidth;
           ctx.globalAlpha = opacity;
           ctx.lineCap = "round";
