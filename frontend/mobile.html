@@ -131,6 +131,78 @@
       display: none;
     }
 
+    .preview-tools {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .rotate-btn {
+      flex: 1;
+      min-height: 40px;
+      font-size: 14px;
+    }
+
+    .rotate-meta {
+      font-size: 12.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      padding: 0 4px;
+    }
+
+    .history-section {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .history-section.has-items {
+      display: flex;
+    }
+
+    .history-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .history-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--paper-soft);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+
+    .history-name {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    .history-badge {
+      flex-shrink: 0;
+      color: var(--ok);
+      font-weight: 600;
+      font-size: 12px;
+    }
+
     .btn-row {
       display: flex;
       flex-direction: column;
@@ -235,6 +307,11 @@
       </div>
     </div>
 
+    <div class="preview-tools">
+      <button id="btn-mobile-rotate" class="btn btn-secondary rotate-btn" type="button" disabled>旋转 90°</button>
+      <span id="rotate-meta" class="rotate-meta">当前角度 0° · 发送前自动轻压缩</span>
+    </div>
+
     <!-- 主选图输入（优先唤起后置相机）及相册备选输入 -->
     <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
     <input id="album-input" type="file" accept="image/png,image/jpeg,image/webp,image/*" hidden />
@@ -246,6 +323,11 @@
     </div>
 
     <div id="status-box" class="status-box" role="status" aria-live="polite"></div>
+
+    <section id="mobile-history-section" class="history-section" aria-label="本次已传笔记清单">
+      <div class="history-title">本次已送达电脑</div>
+      <div id="mobile-history-list" class="history-list"></div>
+    </section>
   </main>
 
   <script>
@@ -257,19 +339,116 @@
       const sessionLabel = document.getElementById("session-label");
       const previewBox = document.getElementById("preview-box");
       const previewImg = document.getElementById("preview-img");
+      const btnMobileRotate = document.getElementById("btn-mobile-rotate");
+      const rotateMeta = document.getElementById("rotate-meta");
       const cameraInput = document.getElementById("camera-input");
       const albumInput = document.getElementById("album-input");
       const btnPickPhoto = document.getElementById("btn-pick-photo");
       const btnPickAlbum = document.getElementById("btn-pick-album");
       const btnSend = document.getElementById("btn-send");
       const statusBox = document.getElementById("status-box");
+      const historySection = document.getElementById("mobile-history-section");
+      const historyList = document.getElementById("mobile-history-list");
 
       let selectedFile = null;
-      let previewUrl = "";
+      let rawImageUrl = "";
+      let previewObjectUrl = "";
+      let rotateDeg = 0;
 
       function showStatus(text, kind) {
         statusBox.textContent = text;
         statusBox.className = "status-box is-show " + (kind === "ok" ? "is-ok" : kind === "err" ? "is-err" : "is-info");
+      }
+
+      function loadImage(src) {
+        return new Promise(function (resolve, reject) {
+          const img = new Image();
+          img.onload = function () { resolve(img); };
+          img.onerror = function () { reject(new Error("无法读取所选照片")); };
+          img.src = src;
+        });
+      }
+
+      /** 按当前旋转角度在离屏 Canvas 渲染并等比压缩至长边 <= 2048px JPEG 0.90 */
+      async function renderRotatedCompressedBlob(srcUrl, deg, maxSide, quality) {
+        const img = await loadImage(srcUrl);
+        const natW = img.naturalWidth || img.width || 1200;
+        const natH = img.naturalHeight || img.height || 1600;
+        const normDeg = ((deg % 360) + 360) % 360;
+        const swap = normDeg === 90 || normDeg === 270;
+        const rotW = swap ? natH : natW;
+        const rotH = swap ? natW : natH;
+
+        const longEdge = Math.max(rotW, rotH);
+        const ratio = longEdge > maxSide ? maxSide / longEdge : 1;
+        const dstW = Math.max(1, Math.round(rotW * ratio));
+        const dstH = Math.max(1, Math.round(rotH * ratio));
+        const drawW = Math.max(1, Math.round(natW * ratio));
+        const drawH = Math.max(1, Math.round(natH * ratio));
+
+        const canvas = document.createElement("canvas");
+        canvas.width = dstW;
+        canvas.height = dstH;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fillRect(0, 0, dstW, dstH);
+        ctx.translate(dstW / 2, dstH / 2);
+        ctx.rotate((normDeg * Math.PI) / 180);
+        ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+
+        return new Promise(function (resolve, reject) {
+          canvas.toBlob(
+            function (blob) {
+              if (!blob) {
+                reject(new Error("照片压缩失败"));
+                return;
+              }
+              resolve({ blob: blob, width: dstW, height: dstH });
+            },
+            "image/jpeg",
+            quality
+          );
+        });
+      }
+
+      async function updateRotatedPreview() {
+        if (!rawImageUrl) return;
+        rotateMeta.textContent = "当前角度 " + rotateDeg + "° · 发送前自动轻压缩";
+        if (rotateDeg === 0) {
+          previewImg.src = rawImageUrl;
+          return;
+        }
+        try {
+          const out = await renderRotatedCompressedBlob(rawImageUrl, rotateDeg, 1280, 0.85);
+          if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+          previewObjectUrl = URL.createObjectURL(out.blob);
+          previewImg.src = previewObjectUrl;
+        } catch (_) {
+          previewImg.src = rawImageUrl;
+        }
+      }
+
+      function appendHistoryItem(fileName) {
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, "0");
+        const mm = String(now.getMinutes()).padStart(2, "0");
+        const ss = String(now.getSeconds()).padStart(2, "0");
+
+        const row = document.createElement("div");
+        row.className = "history-item";
+
+        const nameEl = document.createElement("span");
+        nameEl.className = "history-name";
+        nameEl.textContent = fileName + " · " + hh + ":" + mm + ":" + ss;
+
+        const badgeEl = document.createElement("span");
+        badgeEl.className = "history-badge";
+        badgeEl.textContent = "已送达电脑 ✓";
+
+        row.appendChild(nameEl);
+        row.appendChild(badgeEl);
+        historyList.prepend(row);
+        historySection.classList.add("has-items");
       }
 
       if (!sid) {
@@ -285,17 +464,28 @@
 
       function handleFilePicked(file) {
         if (!file) return;
-        if (previewUrl) {
-          URL.revokeObjectURL(previewUrl);
+        if (rawImageUrl) URL.revokeObjectURL(rawImageUrl);
+        if (previewObjectUrl) {
+          URL.revokeObjectURL(previewObjectUrl);
+          previewObjectUrl = "";
         }
         selectedFile = file;
-        previewUrl = URL.createObjectURL(file);
-        previewImg.src = previewUrl;
+        rotateDeg = 0;
+        rawImageUrl = URL.createObjectURL(file);
+        previewImg.src = rawImageUrl;
         previewBox.classList.add("has-image");
+        btnMobileRotate.disabled = false;
+        rotateMeta.textContent = "当前角度 0° · 发送前自动轻压缩";
         btnSend.disabled = false;
         btnSend.textContent = "发送到电脑工作台";
-        showStatus("照片已就绪，点击下方按钮发送到电脑端。", "info");
+        showStatus("照片已就绪，如需扶正可点「旋转 90°」，再发送到电脑端。", "info");
       }
+
+      btnMobileRotate.addEventListener("click", function () {
+        if (!selectedFile) return;
+        rotateDeg = (rotateDeg + 90) % 360;
+        updateRotatedPreview();
+      });
 
       btnPickPhoto.addEventListener("click", function () {
         cameraInput.click();
@@ -320,12 +510,23 @@
       btnSend.addEventListener("click", async function () {
         if (!selectedFile) return;
         btnSend.disabled = true;
-        btnSend.textContent = "正在发送到电脑…";
-        showStatus("正在通过局域网传送高清笔记照片…", "info");
+        btnMobileRotate.disabled = true;
+        btnSend.textContent = "正在轻压缩并发送到电脑…";
+        showStatus("正在按 " + rotateDeg + "° 方向自动轻压缩并传送笔记照片…", "info");
 
         try {
+          let uploadFile = selectedFile;
+          const baseName = (selectedFile.name || "mobile_note.jpg").replace(/\.[^.]+$/, "");
+          const targetName = baseName + ".jpg";
+          try {
+            const compressed = await renderRotatedCompressedBlob(rawImageUrl, rotateDeg, 2048, 0.90);
+            uploadFile = new File([compressed.blob], targetName, { type: "image/jpeg" });
+          } catch (_) {
+            uploadFile = selectedFile;
+          }
+
           const formData = new FormData();
-          formData.append("file", selectedFile);
+          formData.append("file", uploadFile);
           const res = await fetch("/api/mobile/upload/" + encodeURIComponent(sid), {
             method: "POST",
             body: formData,
@@ -340,13 +541,16 @@
             const msg = (data && data.detail) || ("上传失败（HTTP " + res.status + "）");
             throw new Error(msg);
           }
+          appendHistoryItem(uploadFile.name || targetName);
           showStatus("发送成功！电脑工作台正在铺开笔记并生成四色批注，你也可以直接继续拍下一页。", "ok");
           btnSend.textContent = "再次发送或继续拍下一页";
           btnSend.disabled = false;
+          btnMobileRotate.disabled = false;
         } catch (err) {
           showStatus(err.message || "发送失败，请确认电脑与手机在同一 Wi-Fi 下。", "err");
           btnSend.textContent = "重试发送";
           btnSend.disabled = false;
+          btnMobileRotate.disabled = false;
         }
       });
     })();

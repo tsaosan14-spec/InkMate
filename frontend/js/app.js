@@ -184,6 +184,8 @@ const dom = {
 
   inspectorResizer: document.getElementById("inspector-resizer"),
   inspectorPanel: document.getElementById("inspector-panel"),
+  btnPageFontDec: document.getElementById("btn-page-font-dec"),
+  btnPageFontInc: document.getElementById("btn-page-font-inc"),
   totalCountBadge: document.getElementById("total-count-badge"),
   noteMetaInfo: document.getElementById("note-meta-info"),
   editorSection: document.getElementById("editor-section"),
@@ -2420,6 +2422,8 @@ function syncToolbarState(state) {
   dom.btnCropPage.disabled = !hasImage || state.isLoading;
   dom.btnAddAnnotation.disabled = !hasImage || state.isLoading;
   dom.btnRelayout.disabled = !hasImage || !hasAnnotations || state.isLoading;
+  dom.btnPageFontDec.disabled = !hasImage || !hasAnnotations || state.isLoading;
+  dom.btnPageFontInc.disabled = !hasImage || !hasAnnotations || state.isLoading;
   dom.btnCopyMerged.disabled = !hasImage || state.isLoading;
   dom.btnExportPreview.disabled = !hasImage || state.isLoading;
   dom.btnExportMerged.disabled = !hasImage || state.isLoading;
@@ -3402,9 +3406,39 @@ function bindEvents() {
     store.redo();
   });
 
-  // 新增批注 / 智能避让重排
+  // 新增批注 / 智能避让重排 / V1.7.0 整页批注字号一键统调
   dom.btnAddAnnotation.addEventListener("click", handleAddManualAnnotation);
   dom.btnRelayout.addEventListener("click", handleSmartRelayout);
+
+  const adjustAllPageAnnotationFonts = (delta) => {
+    const anns = store.state.annotations || [];
+    if (anns.length === 0) return;
+    commitPendingTextHistory();
+    commitPendingNudgeHistory();
+    const updated = store.batchUpdateAnnotations(
+      anns.map((a) => a.id),
+      (ann) => {
+        const nextSize = clamp(
+          (ann.font_size || DEFAULT_FONT_SIZE) + delta,
+          MIN_FONT_SIZE,
+          MAX_FONT_SIZE
+        );
+        return nextSize === ann.font_size ? null : { font_size: nextSize };
+      },
+      { recordHistory: true }
+    );
+    if (updated.length > 0) {
+      showToast(
+        `已同步${delta > 0 ? "放大" : "缩小"}本页 ${updated.length} 条批注字号（可按 Ctrl+Z 撤销）`,
+        "info",
+        2200
+      );
+    } else {
+      showToast(delta > 0 ? "本页全部批注已达最大字号" : "本页全部批注已达最小字号", "info", 1800);
+    }
+  };
+  dom.btnPageFontDec.addEventListener("click", () => adjustAllPageAnnotationFonts(-2));
+  dom.btnPageFontInc.addEventListener("click", () => adjustAllPageAnnotationFonts(2));
 
   // V1.6.0 一键复制带批注合成图 & 导出预览与画质弹窗
   dom.btnCopyMerged.addEventListener("click", async () => {
@@ -3543,7 +3577,13 @@ function bindEvents() {
       evt.preventDefault();
 
       const oldZoom = store.state.zoom || 1;
-      const factor = evt.deltaY < 0 ? 1.12 : 0.89;
+      // V1.7.0 区分触控板连续细粒度/双指捏合缩放与鼠标阶梯滚轮
+      const isFineTrackpad = evt.ctrlKey || Math.abs(evt.deltaY) < 40;
+      const factor = isFineTrackpad
+        ? Math.exp(-clamp(evt.deltaY, -120, 120) * 0.0028)
+        : evt.deltaY < 0
+          ? 1.12
+          : 0.89;
       zoomToAtPoint(oldZoom * factor, evt);
     },
     { passive: false }
@@ -4158,39 +4198,84 @@ function bindEvents() {
     }
   });
 
-  // 全局高频快捷键与手势（输入框聚焦时绝不拦截）
+  // 全局高频快捷键与手势（V1.7.0 Esc 严格 5 层优先级递进关闭栈，输入框聚焦绝不误拦）
   window.addEventListener("keydown", (evt) => {
     if (evt.key === "Escape") {
-      closeAllDropdowns();
-      closeContextMenu();
-      if (reviewCenter.isOpen()) {
-        reviewCenter.close();
+      // 第 1 层：内联原地改字
+      if (inlineEditingId) {
+        evt.preventDefault();
+        closeInlineEditor(false);
         return;
       }
-      if (!dom.mobileSyncModal.classList.contains("hidden")) {
-        closeMobileSyncModal();
+
+      // 第 2 层：右键菜单或顶栏下拉菜单
+      const hasOpenMenu =
+        !dom.contextMenu.classList.contains("hidden") ||
+        !dom.menuExport.classList.contains("hidden") ||
+        !dom.menuProject.classList.contains("hidden");
+      if (hasOpenMenu) {
+        evt.preventDefault();
+        closeContextMenu();
+        closeAllDropdowns();
         return;
       }
-      if (!dom.backupModal.classList.contains("hidden")) {
-        closeBackupModal();
-        return;
-      }
-      if (!dom.shortcutsModal.classList.contains("hidden")) {
-        closeShortcutsModal();
-        return;
-      }
+
+      // 第 3 层：模态弹窗（导出预览 / 快捷键速查 / 备份保险箱 / 手机扫码 / 复习中心）
       if (!dom.exportPreviewModal.classList.contains("hidden")) {
+        evt.preventDefault();
         closeExportPreviewModal();
         return;
       }
+      if (!dom.shortcutsModal.classList.contains("hidden")) {
+        evt.preventDefault();
+        closeShortcutsModal();
+        return;
+      }
+      if (!dom.backupModal.classList.contains("hidden")) {
+        evt.preventDefault();
+        closeBackupModal();
+        return;
+      }
+      if (!dom.mobileSyncModal.classList.contains("hidden")) {
+        evt.preventDefault();
+        closeMobileSyncModal();
+        return;
+      }
+      if (reviewCenter.isOpen()) {
+        evt.preventDefault();
+        reviewCenter.close();
+        return;
+      }
+
+      // 第 4 层：退出非 select 画布工具或取消选中/多选批注
+      if (store.state.activeTool !== "select") {
+        evt.preventDefault();
+        store.setActiveTool("select");
+        return;
+      }
+      if (store.state.selectedIds.length > 0 || store.state.selectedId) {
+        evt.preventDefault();
+        store.selectAnnotation(null);
+        return;
+      }
+
+      // 第 5 层：退出挖空自测 / 分屏对比 / 全屏专注（每次仅退出最顶层一个）
       if (store.state.clozeMode) {
+        evt.preventDefault();
         store.setClozeMode(false);
         return;
       }
+      if (isSplitCompareActive) {
+        evt.preventDefault();
+        setSplitCompareActive(false);
+        return;
+      }
       if (isFocusMode) {
+        evt.preventDefault();
         setFocusMode(false);
         return;
       }
+      return;
     }
 
     if (
@@ -4351,14 +4436,6 @@ function bindEvents() {
         showToast("已删除选中批注（可按 Ctrl+Z 撤销）", "info");
       }
       return;
-    }
-
-    if (evt.key === "Escape") {
-      if (store.state.activeTool !== "select") {
-        store.setActiveTool("select");
-      } else if (store.state.selectedId || store.state.selectedIds.length > 0) {
-        store.selectAnnotation(null);
-      }
     }
   });
 

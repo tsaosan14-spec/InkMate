@@ -98,7 +98,15 @@ def layout_annotations(
             box=_clamp_rect_to_bounds(best_box, safe_bounds),
         )
 
-    return [item for item in results if item is not None]
+    ordered_items = [item for item in results if item is not None]
+    # 第三步（V1.7.0 出版物级页边栏美化）：柔和对齐同侧右侧页边栏批注的左缘 x 坐标
+    return _align_margin_columns(
+        ordered_items,
+        integral,
+        grid.shape[0],
+        grid.shape[1],
+        safe_bounds,
+    )
 
 
 def _compute_safe_bounds(paper_bounds: Rect | None) -> Rect:
@@ -835,3 +843,175 @@ def _find_best_box(
                 best_rect = cand
 
     return _clamp_rect_to_bounds(best_rect, safe_bounds)
+
+
+def _align_margin_columns(
+    placed_items: list[AnnotationItem],
+    prefix: np.ndarray,
+    rows: int,
+    cols: int,
+    paper_bounds: Rect | None = None,
+) -> list[AnnotationItem]:
+    """V1.7.0 后处理：将右侧页边栏中水平位置相近的同列批注柔和左对齐，呈现出版物级整齐观感。
+
+    安全铁律（只要任意一条不满足，对应批注保持原位不动）：
+    1. 严格位于 paper_bounds 内部（绝不跑出纸张）；
+    2. 核心墨迹占比 < 0.025 且不增加原有遮挡（零新增压字）；
+    3. 与任意其他批注框零重叠，且不遮挡自身锚点；
+    4. 距离自身锚点不超出安全近距限制，且不新增引导线交叉。
+    """
+    if len(placed_items) < 2:
+        return list(placed_items)
+
+    bounds = (
+        Rect(PAGE_MARGIN, PAGE_MARGIN, 1.0 - 2 * PAGE_MARGIN, 1.0 - 2 * PAGE_MARGIN)
+        if paper_bounds is None
+        else paper_bounds.clamped(0.01)
+    )
+    right_margin_x = bounds.x + bounds.w * 0.48
+
+    # 1. 筛选位于纸面右侧页边区且位于自身锚点右侧的批注
+    margin_indices = [
+        idx
+        for idx, item in enumerate(placed_items)
+        if item.box.x >= right_margin_x and item.box.x >= item.anchor.x2 - 0.01
+    ]
+    if len(margin_indices) < 2:
+        return list(placed_items)
+
+    # 2. 按 box.x 升序聚类：同一列内所有成员的 box.x 差值均 <= 0.045
+    margin_indices.sort(key=lambda idx: placed_items[idx].box.x)
+    groups: list[list[int]] = []
+    current_group: list[int] = [margin_indices[0]]
+    group_min_x = placed_items[margin_indices[0]].box.x
+
+    for idx in margin_indices[1:]:
+        cur_x = placed_items[idx].box.x
+        if cur_x - group_min_x <= 0.045:
+            current_group.append(idx)
+        else:
+            if len(current_group) >= 2:
+                groups.append(current_group)
+            current_group = [idx]
+            group_min_x = cur_x
+    if len(current_group) >= 2:
+        groups.append(current_group)
+
+    if not groups:
+        return list(placed_items)
+
+    aligned = list(placed_items)
+    max_align_edge_dist = 0.18
+
+    # 3. 逐组寻找最安全偏右的对齐基准 target_x，所有安全校验通过后才柔和落位
+    for group in groups:
+        # 构造从偏右到偏左排序的去重候选基准 x
+        raw_xs = sorted({round(aligned[idx].box.x, 4) for idx in group}, reverse=True)
+        if len(raw_xs) <= 1:
+            continue
+
+        best_target_x: float | None = None
+        best_updates: dict[int, Rect] = {}
+        best_aligned_count = 0
+
+        for target_x in raw_xs:
+            # 模拟将组内能安全对齐到 target_x 的成员移动到位
+            trial_boxes = [item.box for item in aligned]
+            trial_updates: dict[int, Rect] = {}
+            aligned_count = 0
+
+            # 先锁定已经恰好位于 target_x 的成员，再逐个校验需移动的成员
+            ordered_members = sorted(
+                group,
+                key=lambda idx: abs(aligned[idx].box.x - target_x),
+            )
+            for idx in ordered_members:
+                item = aligned[idx]
+                old_box = item.box
+                if abs(old_box.x - target_x) <= 1e-4:
+                    aligned_count += 1
+                    continue
+
+                cand = Rect(round(target_x, 4), old_box.y, old_box.w, old_box.h)
+
+                # 校验 1：严格在纸面边界内
+                if cand.x < bounds.x - 1e-6 or cand.x2 > bounds.x2 + 1e-6:
+                    continue
+
+                # 校验 2：核心墨迹 < 0.025 且零增加遮挡
+                old_ink = _query_mean_ink(prefix, rows, cols, old_box.x, old_box.y, old_box.x2, old_box.y2)
+                new_ink = _query_mean_ink(prefix, rows, cols, cand.x, cand.y, cand.x2, cand.y2)
+                old_peak = _query_peak_ink(prefix, rows, cols, old_box)
+                new_peak = _query_peak_ink(prefix, rows, cols, cand)
+                if new_ink >= 0.025 or new_ink > old_ink + 1e-4:
+                    continue
+                if new_peak > max(0.085, old_peak + 1e-4):
+                    continue
+
+                # 校验 3：距自身锚点不超安全近距限制，且保持在锚点右侧不压锚点
+                if cand.x < item.anchor.x2 - 0.01:
+                    continue
+                if _rect_intersection_area(cand, item.anchor, pad=ANCHOR_GAP) > 0.0:
+                    continue
+                old_ed = _rect_edge_distance(old_box, item.anchor)
+                new_ed = _rect_edge_distance(cand, item.anchor)
+                if new_ed > max(old_ed + 0.045, 0.14) or new_ed > max_align_edge_dist:
+                    continue
+
+                # 校验 4：与任意其他批注框零重叠，且不新增与其他锚点的重叠
+                has_conflict = False
+                for j, other_item in enumerate(aligned):
+                    if j == idx:
+                        continue
+                    other_box = trial_boxes[j]
+                    if _rect_intersection_area(cand, other_box, pad=0.0) > 0.0:
+                        has_conflict = True
+                        break
+                    old_anchor_ov = _rect_intersection_area(old_box, other_item.anchor, pad=0.0)
+                    new_anchor_ov = _rect_intersection_area(cand, other_item.anchor, pad=0.0)
+                    if new_anchor_ov > old_anchor_ov + 1e-6:
+                        has_conflict = True
+                        break
+                if has_conflict:
+                    continue
+
+                # 校验 5：不新增引导线交叉或穿框
+                old_seg = _estimate_arrow_segment(old_box, item.anchor)
+                new_seg = _estimate_arrow_segment(cand, item.anchor)
+                crosses = False
+                for j, other_item in enumerate(aligned):
+                    if j == idx:
+                        continue
+                    other_box = trial_boxes[j]
+                    other_seg = _estimate_arrow_segment(other_box, other_item.anchor)
+                    was_crossing = (
+                        _segments_intersect(old_seg[0], old_seg[1], other_seg[0], other_seg[1])
+                        or _segment_intersects_rect(old_seg[0], old_seg[1], other_box)
+                        or _segment_intersects_rect(other_seg[0], other_seg[1], old_box)
+                    )
+                    now_crossing = (
+                        _segments_intersect(new_seg[0], new_seg[1], other_seg[0], other_seg[1])
+                        or _segment_intersects_rect(new_seg[0], new_seg[1], other_box)
+                        or _segment_intersects_rect(other_seg[0], other_seg[1], cand)
+                    )
+                    if now_crossing and not was_crossing:
+                        crosses = True
+                        break
+                if crosses:
+                    continue
+
+                trial_boxes[idx] = cand
+                trial_updates[idx] = cand
+                aligned_count += 1
+
+            # 优先选择能安全对齐最多成员的基准；成员数相同时因 raw_xs 降序自然偏好最安全偏右基准
+            if aligned_count >= 2 and aligned_count > best_aligned_count and trial_updates:
+                best_aligned_count = aligned_count
+                best_target_x = target_x
+                best_updates = trial_updates
+
+        if best_target_x is not None and best_updates:
+            for idx, new_box in best_updates.items():
+                aligned[idx] = replace(aligned[idx], box=new_box)
+
+    return aligned

@@ -1944,6 +1944,47 @@ body {
   font-weight: 700;
 }
 
+.inspector-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* V1.7.0 本页全部批注字号一键统调按钮（优雅置于右侧栏头部，绝不挤占顶栏） */
+.page-font-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border-soft);
+  background: var(--paper-subtle);
+  padding: 1px;
+  gap: 1px;
+}
+
+.btn-page-font {
+  height: 20px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.btn-page-font:hover:not(:disabled) {
+  background: #FFFFFF;
+  color: var(--brand-primary);
+}
+
+.btn-page-font:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .count-pill {
   font-size: 11.5px;
   padding: 2px 8px;

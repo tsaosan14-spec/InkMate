@@ -1,4 +1,4 @@
-"""墨伴 InkMate V1.6.0 FastAPI 应用入口。
+"""墨伴 InkMate V1.7.0 FastAPI 应用入口。
 
 本地开发启动命令（在项目根目录执行）：
     python -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 18000 --reload
@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,8 +19,8 @@ from app.config import FRONTEND_DIR
 
 app = FastAPI(
     title="墨伴 InkMate API",
-    version="1.6.0",
-    description="手写笔记四色智能批注工作台 V1.6.0 后端接口（支持双档/多源 AI、智能页摘要与考点标签、Token 透明统计、局部精批、单条追问、手机扫码传图、整本多页 PDF 导出与本地磁盘备份保险箱）。",
+    version="1.7.0",
+    description="手写笔记四色智能批注工作台 V1.7.0 后端接口（支持双档/多源 AI、智能页摘要与考点标签、Token 透明统计、局部精批、单条追问、手机扫码传图、整本多页 PDF 导出与本地磁盘备份保险箱）。",
 )
 
 # 允许本地及同局域网开发调试跨域访问
@@ -31,6 +31,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_frontend_no_cache_headers(request: Request, call_next):
+    """对前端入口页面与 JS/CSS 静态模块统一禁用浏览器强缓存，避免升级重启后加载旧版 ES Module。"""
+    response = await call_next(request)
+    path = request.url.path
+    if path in ("/", "/mobile.html") or path.startswith(("/js/", "/css/")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
 
 # 挂载笔记批注、手机扫码传图、整本 PDF 导出与本地磁盘备份保险箱路由
 app.include_router(notes_router)

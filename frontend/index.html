@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>墨伴 InkMate V1.6.0 — 四色手写批注与复习工作台</title>
+  <title>墨伴 InkMate V1.7.0 — 四色手写批注与复习工作台</title>
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
@@ -483,7 +483,13 @@
         <div class="inspector-header">
           <div class="inspector-title-row">
             <h2 class="inspector-title">批注面板</h2>
-            <span id="total-count-badge" class="count-pill">0 条</span>
+            <div class="inspector-header-right">
+              <div class="page-font-group" role="group" aria-label="整页批注字号统一调节">
+                <button id="btn-page-font-dec" class="btn-page-font" type="button" disabled title="同步缩小本页全部批注字号（-2px，可 Ctrl+Z 撤销）">A-</button>
+                <button id="btn-page-font-inc" class="btn-page-font" type="button" disabled title="同步放大本页全部批注字号（+2px，可 Ctrl+Z 撤销）">A+</button>
+              </div>
+              <span id="total-count-badge" class="count-pill">0 条</span>
+            </div>
           </div>
           <p id="note-meta-info" class="note-meta-info">尚未加载笔记图片</p>
         </div>
